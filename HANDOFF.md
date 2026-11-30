@@ -1,8 +1,8 @@
 # Project Handoff — Mockup Studio
 
-## PC migration checkpoint (2026-11-30; transfer in progress)
+## PC migration checkpoint (2026-11-30; GitHub saved, Drime pending)
 
-The current working checkout is `C:\Users\user\Videos\BestOfGifts_Master\repos\mockup-studio`, starting from `main` at `707cb37cc67e13942122251dc199bcc882fea1f1` (`origin/main`). The designated Git agent is this session; it uses `migration/2026-11-30` to avoid the `develop` publishing workflow. The new PC checkout should be `C:\Users\User\Videos\GGM\repos\mockup-studio`. The existing uncommitted changes belong to the installer, updater, vectorization and Warm Chrome sessions described below; this checkpoint adds to their handoffs. The final branch commit and remote verification and the Drime copy are **pending**; run `git log -1 --oneline` and compare the remote head on the new PC. Do not call the migration complete from this file until both are verified.
+The current working checkout is `C:\Users\user\Videos\BestOfGifts_Master\repos\mockup-studio`, starting from `main` at `707cb37cc67e13942122251dc199bcc882fea1f1` (`origin/main`). The designated Git agent is this session; it created `migration/2026-11-30` to avoid the `develop` publishing workflow. The migration source commit is `97f777575ae9bcdd13a250fe66eab0fdcbfdd8c1` on GitHub; its 46 changed file blobs matched the old worktree, the old panel asset was removed, and the branch ref was verified. This final handoff correction is a subsequent branch commit; compare the branch head on the new PC. The new PC checkout should be `C:\Users\User\Videos\GGM\repos\mockup-studio`. The existing work belongs to the installer, updater, vectorization and Warm Chrome sessions described below; this checkpoint adds to their handoffs. **Drime copy/verification is pending. Do not call the migration backup complete until the transfer folder is copied and checked.**
 
 ### Work to resume
 
