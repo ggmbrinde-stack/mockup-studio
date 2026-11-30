@@ -1,0 +1,116 @@
+'use strict';
+// Disposable Windows profile test. The install script copy disables only registry writes,
+// which this sandbox denies; the shipped install.ps1 is never modified.
+const fs = require('fs');
+const path = require('path');
+const cp = require('child_process');
+const assert = require('assert');
+const root = path.resolve(__dirname, '..');
+const base = fs.mkdtempSync('C:\\workspace\\ms-maint-');
+const app = path.join(base, 'App Data');
+const local = path.join(base, 'Local Data');
+const home = path.join(base, 'User Profile');
+const temp = path.join(base, 'Temp Space');
+const src = path.join(base, 'Installer Source');
+const dest = path.join(app, 'Adobe', 'CEP', 'extensions', 'com.bestofgifts.vectorizerbridge');
+const work = path.join(home, 'Documents', 'VectorizerBridge');
+const backups = path.join(work, 'backups', 'installer');
+for (const dir of [app, local, home, temp, src, work, dest]) fs.mkdirSync(dir, { recursive: true });
+const env = { ...process.env, APPDATA: app, LOCALAPPDATA: local, USERPROFILE: home, TEMP: temp, TMP: temp,
+  VB_NO_UI: '1', npm_config_cache: 'C:\\Users\\user\\scoop\\persist\\nodejs-lts\\cache', npm_config_offline: 'true' };
+const ps = process.env.SystemRoot + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+const helper = path.join(root, 'tools', 'installer-maintenance.ps1');
+const runtime = ['CSXS', 'dist', 'css', 'host', 'js', 'modules', 'agent'];
+for (const dir of runtime) {
+  fs.cpSync(path.join(root, dir), path.join(src, dir), { recursive: true,
+    filter: p => !p.includes('node_modules') });
+  fs.cpSync(path.join(root, dir), path.join(dest, dir), { recursive: true,
+    filter: p => !p.includes('node_modules') });
+}
+fs.cpSync(path.join(root, 'agent', 'node_modules'), path.join(dest, 'agent', 'node_modules'), { recursive: true });
+fs.copyFileSync(path.join(root, 'index.html'), path.join(src, 'index.html'));
+fs.copyFileSync(path.join(root, 'index.html'), path.join(dest, 'index.html'));
+for (const file of ['installer-maintenance.ps1', 'backup-manifest.cjs', 'installer-lock.ps1']) fs.copyFileSync(path.join(root, 'tools', file), path.join(src, file));
+let install = fs.readFileSync(path.join(root, 'install.ps1'), 'utf8');
+const registry = "$csxsVersions = @('9','10','11','12','13','14','15','16')";
+assert(install.includes(registry), 'registry test anchor');
+install = install.replace(registry, '$csxsVersions = @() # isolated test: registry unavailable');
+fs.writeFileSync(path.join(src, 'install.ps1'), install);
+fs.writeFileSync(path.join(work, 'keep.txt'), 'artwork and profile sentinel');
+const manifest = path.join(dest, 'CSXS', 'manifest.xml');
+fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/3\.0\.7/g, '3.0.6'));
+function run(file, args, extra = {}) {
+  const r = cp.spawnSync(ps, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file, ...args],
+    { env: { ...env, ...extra }, encoding: 'utf8', timeout: 90000, maxBuffer: 4 * 1024 * 1024 });
+  if (r.error) throw r.error;
+  return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
+}
+function backupNames() { return fs.existsSync(backups) ? fs.readdirSync(backups).filter(n => !n.startsWith('.')) : []; }
+try {
+  let r = run(helper, ['-Action', 'Check']);
+  assert.equal(r.code, 2); assert(r.out.includes('v3.0.6') && r.out.includes('v3.0.7'));
+  assert(r.out.includes('no matching validated backup'), 'older build cannot be fully compared before backup');
+  r = run(helper, ['-Action', 'Backup']);
+  assert.equal(r.code, 0, r.out);
+  const previous = backupNames()[0]; assert(previous, 'backup created');
+  assert(fs.existsSync(path.join(backups, previous, 'installer-backup.json')));
+  r = run(helper, ['-Action', 'Check']); assert(r.out.includes('Healthy:'), r.out.slice(-1000));
+  fs.writeFileSync(path.join(dest, 'host', 'core.jsx'), 'damaged');
+  r = run(helper, ['-Action', 'Check']);
+  assert(r.out.includes('PROBLEM:') || r.out.includes('Different'), 'broken install reported');
+  r = run(path.join(src, 'install.ps1'), ['-Clean']);
+  assert.equal(r.code, 0, r.out.slice(-2000));
+  assert(fs.readFileSync(manifest, 'utf8').includes('3.0.7'), 'repaired with bundled build');
+  assert.equal(backupNames().length, 1, 'damaged installation not saved as validated backup');
+  const batchFile = path.join(dest, 'host', 'batch.jsx');
+  const batchOriginal = fs.readFileSync(batchFile);
+  fs.writeFileSync(batchFile, 'corrupt batch script');
+  r = run(helper, ['-Action', 'Check']);
+  assert(r.out.includes('host/batch.jsx') || r.out.includes('host\\batch.jsx'), 'check catches non-required runtime corruption');
+  r = run(helper, ['-Action', 'Backup', '-AllowInvalidSource']);
+  assert.equal(r.code, 2, 'corrupt non-required runtime is not validated as backup');
+  fs.writeFileSync(batchFile, batchOriginal);
+  r = run(helper, ['-Action', 'Restore', '-BackupId', previous]);
+  assert.equal(r.code, 0, r.out);
+  assert(fs.readFileSync(manifest, 'utf8').includes('3.0.6'), 'previous version restored');
+  assert.equal(fs.readFileSync(path.join(work, 'keep.txt'), 'utf8'), 'artwork and profile sentinel');
+  const interrupted = path.join(app,'Adobe','CEP','extensions','.mockup-restore-old-test');
+  fs.renameSync(dest,interrupted);
+  r = run(helper,['-Action','Recover']); assert.equal(r.code,0,r.out);
+  assert(fs.existsSync(dest) && !fs.existsSync(interrupted),'interrupted replacement recovered');
+  r = run(helper,['-Action','Recover']); assert.equal(r.code,0,'recovery retry is idempotent');
+  const currentBackup = backupNames().find(n => n !== previous);
+  assert(currentBackup, 'current build saved before restore');
+  const before = fs.readFileSync(manifest);
+  const daemonInfo = path.join(work, 'agent-daemon.json');
+  fs.writeFileSync(daemonInfo, JSON.stringify({port:1}));
+  r = run(helper, ['-Action', 'WaitAgent']);
+  assert.notEqual(r.code, 0); assert(r.out.includes('no valid PID'));
+  assert(fs.existsSync(daemonInfo)); fs.rmSync(daemonInfo);
+  const owned = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  assert(owned.pid);
+  const status = path.join(work, 'agent-status-test.json');
+  fs.writeFileSync(status, JSON.stringify({ pid: owned.pid, state: 'running' }));
+  try {
+    r = run(helper, ['-Action', 'Restore', '-BackupId', currentBackup]);
+    assert.notEqual(r.code, 0, 'live recorded agent must block restore');
+    assert(r.out.includes('Agent process'), r.out.slice(-800));
+    assert(fs.readFileSync(manifest).equals(before));
+  } finally { owned.kill(); fs.rmSync(status, { force: true }); }
+  // A handle opened without FILE_SHARE_DELETE must block the directory swap.
+  const script = '$h=[IO.File]::Open($env:MS_LOCK_FILE,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None); try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $env:MS_HELPER -Action Restore -BackupId $env:MS_BACKUP_ID; exit $LASTEXITCODE } finally { $h.Dispose() }';
+  const lock = cp.spawnSync(ps, ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    { env: { ...env, MS_LOCK_FILE: path.join(dest, 'host', 'core.jsx'), MS_HELPER: helper, MS_BACKUP_ID: currentBackup }, encoding: 'utf8', timeout: 90000 });
+  assert.notEqual(lock.status, 0, 'locked folder should refuse restore');
+  assert(fs.readFileSync(manifest).equals(before), 'locked restore retained current install');
+  const corrupt = path.join(backups, currentBackup, 'host', 'core.jsx');
+  fs.writeFileSync(corrupt, 'corrupt');
+  r = run(helper, ['-Action', 'Restore', '-BackupId', currentBackup]);
+  assert.notEqual(r.code, 0); assert(r.out.includes('missing or corrupt'));
+  assert(fs.readFileSync(manifest).equals(before));
+  fs.rmSync(path.join(backups, previous, 'installer-backup.json'));
+  r = run(helper, ['-Action', 'Restore', '-BackupId', previous]);
+  assert.notEqual(r.code, 0); assert(fs.readFileSync(manifest).equals(before));
+  console.log('PASS check healthy/broken, repair, backup, restore, corrupt/missing backup, locked folder, rollback. Test root: '+base);
+  fs.rmSync(base, { recursive: true, force: true });
+} catch (e) { console.error(e); console.error('Test root retained: '+base); process.exitCode = 1; }

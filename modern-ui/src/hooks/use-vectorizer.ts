@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useCallback } from "react";
 import { useCore } from "../context/core-context";
 import { hostBridge, setHostOk, getCS, useHost } from "../hooks/use-host";
+import { isFreshUpdateCheck, updateCheckDisplay, updateRunStatus } from "../lib/update-check-display";
 
 /* The host scripts are loaded once per panel, whatever React does with its effects. */
 let booted = false;
@@ -15,6 +16,9 @@ export function useVectorizer() {
   const updatePollTimerRef = useRef<any>(null);
   const updateConfirmArmedRef = useRef(false);
   const updateConfirmTimerRef = useRef<any>(null);
+  const armedTargetRef = useRef("");
+  const restoreConfirmRef = useRef("");
+  const checkStartedAtRef = useRef(0);
 
   const setSvgHistory = useCallback((files: any[]) => {
     actions.setState({ _svgFiles: files || [] });
@@ -211,6 +215,24 @@ export function useVectorizer() {
     });
   }, [actions, evalJsx, parseResult]);
 
+  const waitForWarmStop = useCallback((onStopped?: () => void) => {
+    const deadline = Date.now() + 15000;
+    function poll() {
+      evalJsx("VB.daemonStatus()", (text: string) => {
+        const r = parseResult(text);
+        if (r?.state === "stopped") {
+          actions.setState({ daemon: { state: "stopped", busy: false, ui: "" } });
+          actions.log("Warm Chrome stopped.");
+          if (onStopped) onStopped();
+        } else if (Date.now() >= deadline) {
+          actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "error" } }));
+          actions.log("Warm Chrome stop could not be confirmed. Its profile remains guarded.");
+        } else setTimeout(poll, 500);
+      });
+    }
+    poll();
+  }, [actions, evalJsx, parseResult]);
+
   const ensureDaemonRunning = useCallback(() => {
     if (!hostBridge.hostOk || !live.current.settings.warmDaemon) return;
     const want = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
@@ -235,22 +257,25 @@ export function useVectorizer() {
       }
       if (running && isFinite(cur) && cur !== want) {
         actions.log("Restarting warm Chrome for workers " + cur + " -> " + want);
-        evalJsx("VB.agentStart('daemon-stop','')", () => {
-          actions.setState({ daemon: { state: "stopped", busy: false, ui: "" } });
-          setTimeout(startDaemon, 900);
+        evalJsx("VB.agentStart('daemon-stop','')", (r: any) => {
+          if (String(r) === "started") waitForWarmStop(startDaemon);
+          else actions.log("Warm Chrome stop failed: " + r);
         });
       } else startDaemon();
     });
-  }, [live, actions, evalJsx, parseResult, refreshDaemonStatus]);
+  }, [live, actions, evalJsx, parseResult, refreshDaemonStatus, waitForWarmStop]);
 
   const stopWarmDaemon = useCallback(() => {
     if (!hostBridge.hostOk) return;
     actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "stopping" } }));
-    evalJsx("VB.agentStart('daemon-stop', '')", () => {
-      actions.setState({ daemon: { state: "stopped", busy: false, ui: "" } });
-      actions.log("Warm Chrome stopped.");
+    evalJsx("VB.agentStart('daemon-stop', '')", (r: any) => {
+      if (String(r) === "started") waitForWarmStop();
+      else {
+        actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "error" } }));
+        actions.log("Warm Chrome stop failed: " + r);
+      }
     });
-  }, [actions, evalJsx]);
+  }, [actions, evalJsx, waitForWarmStop]);
 
   // --- Updater UI ---
   // Every change is user-triggered; "apply" still needs a second click within 8 s.
@@ -265,9 +290,11 @@ export function useVectorizer() {
      can never drift out of sync. */
   const disarmUpdate = useCallback(() => {
     updateConfirmArmedRef.current = false;
+    armedTargetRef.current = "";
+    restoreConfirmRef.current = "";
     if (updateConfirmTimerRef.current) try { clearTimeout(updateConfirmTimerRef.current); } catch { }
     updateConfirmTimerRef.current = null;
-    actions.setState({ updateArmed: false });
+    actions.setState({ updateArmed: false, updateRestoreArmed: false });
   }, [actions]);
 
   const renderUpdate = useCallback((r: any) => {
@@ -275,40 +302,47 @@ export function useVectorizer() {
     const u = live.current.update;
     const st = String(r.state);
     const staged = st === "done";
+    const installed = actions.extensionVersion();
+    const check = (st === "available" || st === "uptodate")
+      ? updateCheckDisplay(r, installed, checkStartedAtRef.current, updateText) : null;
+    const empty = st === "noBuilds" && isFreshUpdateCheck(r, installed, checkStartedAtRef.current);
+    const checking = st === "checking" && isFreshUpdateCheck(r, installed, checkStartedAtRef.current);
+    const freshResult = check && check.statusText !== updateText("updateCheckAgain");
+    const targets = freshResult && Array.isArray(r.targets) ? r.targets : [];
+    const backups = (freshResult || empty) && Array.isArray(r.backups) ? r.backups : [];
     let statusText = "";
     switch (st) {
-      case "checking": statusText = updateText("updateChecking"); break;
-      case "available": statusText = updateText("updateAvailable", r.latest); break;
-      case "uptodate": statusText = updateText("updateUpToDate", r.latest || r.current); break;
-      case "downloading": statusText = updateText("updateDownloading"); break;
-      case "installing": statusText = updateText(r.restoring ? "updateRestoring" : "updateInstalling"); break;
-      case "done": statusText = updateText("updateDone", r.version); break;
-      case "restored": statusText = updateText("updateRestored", r.version); break;
-      case "error": statusText = updateText("updateFailed") + " " + (r.message || ""); break;
+      case "checking": statusText = updateText(checking ? "updateChecking" : "updateCheckAgain"); break;
+      case "available":
+      case "uptodate": statusText = check!.statusText; break;
+      case "noBuilds": statusText = updateText(empty ? "updateNoBuilds" : "updateCheckAgain"); break;
+      default: statusText = updateRunStatus(r, updateText); break;
     }
-    let notes = "";
-    if (st === "available" || st === "uptodate") {
-      const raw = r && r.notes ? String(r.notes).replace(/\r\n/g, "\n").trim() : "";
-      const version = String((r && (r.version || r.latest || r.current)) || "").replace(/^v/i, "");
-      notes = raw ? (version ? "v" + version + " — " : "") + raw.replace(/[\r\n]+/g, " \u2022 ") : "";
-    }
+    const notes = check ? check.notes : "";
     actions.setState({
-      updateArmed: st === "available" ? u && live.current.updateArmed : false,
+      updateArmed: st === "available" && check?.available ? u && live.current.updateArmed : false,
       update: {
         ...u,
-        available: st === "available",
-        checking: st === "checking",
+        channel: r.channel === "commits" ? "commits" : u.channel,
+        targets: check || empty ? targets : u.targets,
+        selectedId: check || empty ? (targets.find((t: any) => t.id === r.selectedId)?.id || targets[0]?.id || "") : u.selectedId,
+        backups: check || empty ? backups : u.backups,
+        selectedBackup: check || empty ? (backups.find((b: any) => b.valid)?.id || "") : u.selectedBackup,
+        installedCommit: check || empty ? String(r.installed?.commit || "") : u.installedCommit,
+        hasBackups: check || empty ? backups.some((b: any) => b.valid) : u.hasBackups,
+        available: check ? check.available : false,
+        checking,
         downloading: st === "downloading" || st === "installing",
         staged,
-        remoteVersion: r.latest || r.version || (staged ? u.remoteVersion : "") || "",
+        remoteVersion: check ? check.remoteVersion : r.latest || r.version || (staged ? u.remoteVersion : "") || "",
         stagedVersion: staged ? String(r.version || "") : u.stagedVersion,
-        current: r.current || u.current,
+        current: installed,
         statusText,
         notes,
         needsRestart: staged || st === "restored",
       },
     });
-    if (st !== "available") disarmUpdate();
+    if (st !== "available" || !check?.available) disarmUpdate();
   }, [live, actions, updateText]);
 
   const refreshUpdateInfo = useCallback(() => {
@@ -316,13 +350,6 @@ export function useVectorizer() {
     evalJsx("VB.updateStatus()", (txt: string) => {
       const r = parseResult(txt);
       if (r && r.state) renderUpdate(r);
-      evalJsx("VB.updateBackups()", (txt2: string) => {
-        const b = parseResult(txt2);
-        actions.setState(prev => {
-          const has = !!(b && b.backups && b.backups.length);
-          return prev.update.hasBackups === has ? prev : { ...prev, update: { ...prev.update, hasBackups: has } };
-        });
-      });
     });
   }, [actions, evalJsx, parseResult, renderUpdate]);
 
@@ -341,28 +368,46 @@ export function useVectorizer() {
     }, 1000);
   }, [evalJsx, parseResult, renderUpdate, refreshUpdateInfo]);
 
-  const startUpdate = useCallback((action: string) => {
+  const startUpdate = useCallback((action: string, channel = "stable", targetId = "") => {
     if (!hostBridge.hostOk) { actions.showError(actions.t("errorHost")); return; }
-    evalJsx(`VB.startUpdate('${action}')`, (res: any) => {
+    if (action === "check") checkStartedAtRef.current = Date.now();
+    evalJsx(`VB.startUpdate(${JSON.stringify(action)}, ${JSON.stringify(channel)}, ${JSON.stringify(targetId)})`, (res: any) => {
       const out = String(res || "");
-      if (out !== "started") { renderUpdate({ state: "error", message: out.replace(/^error:\s*/, "") }); return; }
-      renderUpdate({ state: action === "check" ? "checking" : "installing", restoring: action === "restore" });
+      if (out !== "started") {
+        if (action === "check") checkStartedAtRef.current = 0;
+        renderUpdate({ state: "error", message: out.replace(/^error:\s*/, "") }); return;
+      }
+      renderUpdate(action === "check"
+        ? { state: "checking", current: actions.extensionVersion(), time: checkStartedAtRef.current }
+        : { state: "installing", restoring: action === "restore" });
       pollUpdate(0);
     });
   }, [actions, evalJsx, renderUpdate, pollUpdate]);
 
-  const armOrApplyUpdate = useCallback(() => {
-    if (updateConfirmArmedRef.current) {
+  const armOrApplyUpdate = useCallback((channel: string, targetId: string) => {
+    if (!targetId) return;
+    if (updateConfirmArmedRef.current && armedTargetRef.current === targetId) {
       disarmUpdate();
-      startUpdate("apply");
+      startUpdate("apply", channel, targetId);
       return;
     }
     updateConfirmArmedRef.current = true;
+    armedTargetRef.current = targetId;
     actions.setState({ updateArmed: true });
     updateConfirmTimerRef.current = setTimeout(() => {
       disarmUpdate();
     }, 8000);
   }, [actions, startUpdate, disarmUpdate]);
+
+  const armOrRestoreUpdate = useCallback((channel: string, backupId: string) => {
+    if (!backupId) return;
+    if (restoreConfirmRef.current === backupId) {
+      disarmUpdate(); startUpdate("restore", channel, backupId); return;
+    }
+    restoreConfirmRef.current = backupId;
+    actions.setState({ updateRestoreArmed: true });
+    updateConfirmTimerRef.current = setTimeout(disarmUpdate, 8000);
+  }, [actions, disarmUpdate, startUpdate]);
 
   const autoCheckUpdates = useCallback(() => {
     if (!hostBridge.hostOk) return;
@@ -434,9 +479,9 @@ export function useVectorizer() {
     g.VBPanel = g.VBPanel || {};
     g.VBPanel.vectorizer = {
       signIn, cancel, ensureDaemonRunning, stopWarmDaemon, refreshSvgHistory, revealFile, placeHistoryFile,
-      armOrApplyUpdate, startUpdate,
+      armOrApplyUpdate, armOrRestoreUpdate, startUpdate,
     };
-  }, [signIn, cancel, ensureDaemonRunning, stopWarmDaemon, refreshSvgHistory, revealFile, placeHistoryFile, armOrApplyUpdate, startUpdate]);
+  }, [signIn, cancel, ensureDaemonRunning, stopWarmDaemon, refreshSvgHistory, revealFile, placeHistoryFile, armOrApplyUpdate, armOrRestoreUpdate, startUpdate]);
 
   return { signIn, cancel, ensureDaemonRunning, stopWarmDaemon, refreshSvgHistory };
 }

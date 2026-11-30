@@ -6,7 +6,8 @@
   into %APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge, installs agent
   dependencies when missing, enables PlayerDebugMode for CSXS 9-16 and verifies the result.
   Development files (docs, .gitignore, installers) are not copied and stale copies are pruned.
-  Never touches %USERPROFILE%\Documents\VectorizerBridge (user runtime data).
+  Preserves artwork, settings and profile in %USERPROFILE%\Documents\VectorizerBridge;
+  saves validated installer backups in its backups\installer subfolder.
 
   The agent needs Node.js. When the PC has none, setup downloads the official Node.js LTS
   Windows build, checks it against nodejs.org's SHASUMS256.txt and unpacks it into
@@ -26,7 +27,8 @@
 #>
 [CmdletBinding()]
 param(
-  [switch]$Force
+  [switch]$Force,
+  [switch]$Clean
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +36,12 @@ $ExtensionId = 'com.bestofgifts.vectorizerbridge'
 $Source = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
 $Dest = [IO.Path]::GetFullPath((Join-Path $env:APPDATA "Adobe\CEP\extensions\$ExtensionId")).TrimEnd('\')
 $RuntimeDir = Join-Path $env:USERPROFILE 'Documents\VectorizerBridge'
+$ExtRoot = [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'Adobe\CEP\extensions')).TrimEnd('\')
+$Candidate = Join-Path $ExtRoot ('.mockup-studio-stage-' + [guid]::NewGuid().ToString('N'))
+$Backup = Join-Path $ExtRoot ('.mockup-studio-backup-' + [guid]::NewGuid().ToString('N'))
+$committed = $false
+$mutationLock = $null
+$actionLog = $false
 
 # ------------------------------------------------------------------ console UI
 # Same presentation as install-online.ps1: a live step line while work runs, then one compact
@@ -156,6 +164,34 @@ function Save-HttpsFile([string]$Url, [string]$OutFile) {
   $headers = @{ 'User-Agent' = 'MockupStudio-Installer' }
   Invoke-WebRequest -Uri $Url -UseBasicParsing -Headers $headers -OutFile $OutFile -TimeoutSec 300
 }
+function Test-Puppeteer([string]$NodePath, [string]$AgentPath) {
+  if (-not (Test-Path -LiteralPath (Join-Path $AgentPath 'node_modules\puppeteer-core\package.json'))) { return $false }
+  $previous = $env:MS_AGENT_CHECK_DIR
+  $env:MS_AGENT_CHECK_DIR = $AgentPath
+  try {
+    & $NodePath -e "require(require('path').join(process.env.MS_AGENT_CHECK_DIR,'node_modules','puppeteer-core'))" 2>$null
+    return ($LASTEXITCODE -eq 0)
+  } catch { return $false }
+  finally { $env:MS_AGENT_CHECK_DIR = $previous }
+}
+function Remove-InstallerTree([string]$Target) {
+  $full = [IO.Path]::GetFullPath($Target).TrimEnd('\')
+  if (-not $full.StartsWith($ExtRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or
+      ($full -ne $Candidate -and $full -ne $Backup)) {
+    throw "Refusing cleanup outside installer staging: $full"
+  }
+  if (-not (Test-Path -LiteralPath $full)) { return }
+  foreach ($component in @($ExtRoot,$full)) {
+    if ((Get-Item -LiteralPath $component -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing cleanup through a junction or link: $component" }
+  }
+  $empty = Join-Path $env:TEMP ('ms-empty-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $empty | Out-Null
+  try {
+    & robocopy $empty $full /MIR /XJ /R:1 /W:1 /NFL /NDL /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Could not clear staging directory: $full (robocopy exit $LASTEXITCODE)." }
+    Remove-Item -LiteralPath $full -Force
+  } finally { Remove-Item -LiteralPath $empty -Force -ErrorAction SilentlyContinue }
+}
 
 Initialize-Ui
 Head 'Mockup Studio - installing for the current user'
@@ -164,16 +200,37 @@ Note "target: $Dest"
 Write-Host ''
 
 try {
+  $lockScript = Join-Path $Source 'installer-lock.ps1'
+  if (-not (Test-Path -LiteralPath $lockScript)) { $lockScript = Join-Path $Source 'tools\installer-lock.ps1' }
+  if (-not (Test-Path -LiteralPath $lockScript)) { throw 'Installer lock helper is missing; current panel was kept.' }
+  . $lockScript
+  $mutationLock = Enter-InstallerMutation
+  $actionLog = Start-InstallerActionLog
   # ---------------------------------------------------------------- 1. Illustrator
   Start-Step 1 6 'Checking Illustrator'
+  $maintenance = Join-Path $Source 'installer-maintenance.ps1'
+  if (-not (Test-Path -LiteralPath $maintenance)) { $maintenance = Join-Path $Source 'tools\installer-maintenance.ps1' }
+  if (-not (Test-Path -LiteralPath $maintenance)) { throw 'Installer maintenance helper is missing; current panel was kept.' }
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $maintenance -Action Recover | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw 'An interrupted installation could not be recovered. Current panel was kept.' }
 
   # Guard: install.ps1 used to be shipped inside the extension, so it could be run from the
   # installed folder. Mirroring a folder onto itself makes robocopy exit 16 with a vague error.
-  if ($Source -eq $Dest) {
+  if ($Source -ieq $Dest) {
     throw "Refusing to install: source and destination are the same folder ($Dest). Run install.ps1 from the repository or unzipped source, not from the installed extension."
   }
   if (-not (Test-Path (Join-Path $Source 'CSXS\manifest.xml'))) {
     throw "Source manifest not found: $(Join-Path $Source 'CSXS\manifest.xml'). Run install.ps1 from the extension source folder."
+  }
+  $sourceManifest = [IO.File]::ReadAllText((Join-Path $Source 'CSXS\manifest.xml'))
+  $sourceVersion = [regex]::Match($sourceManifest, 'ExtensionBundleVersion="([0-9]+(?:\.[0-9]+){0,3})"')
+  if (-not $sourceVersion.Success) { throw 'Installer manifest has no valid version; current panel was kept.' }
+  $currentManifest = Join-Path $Dest 'CSXS\manifest.xml'
+  if (Test-Path -LiteralPath $currentManifest) {
+    $currentVersion = [regex]::Match([IO.File]::ReadAllText($currentManifest), 'ExtensionBundleVersion="([0-9]+(?:\.[0-9]+){0,3})"')
+    if ($currentVersion.Success -and [version]$currentVersion.Groups[1].Value -gt [version]$sourceVersion.Groups[1].Value) {
+      throw "Installed v$($currentVersion.Groups[1].Value) is newer than bundled v$($sourceVersion.Groups[1].Value). Use a newer installer or Restore previous version. Current panel was kept."
+    }
   }
 
   # The manifest lists the Illustrator hosts this build loads in (2025 = ILST 29.0). Report
@@ -269,15 +326,15 @@ try {
   # Node ships npm as three files in one folder: npm, npm.cmd and npm.ps1. PowerShell resolves
   # the bare name to npm.ps1, and cmd.exe cannot run a .ps1: Windows hands it to the .ps1 file
   # association, which opens Notepad instead of running npm. Only cmd/exe launchers are used.
-  $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-  if (-not $npmCmd) { $npmCmd = Get-Command npm.exe -ErrorAction SilentlyContinue }
-  if ($npmCmd) { $npmExe = [string]$npmCmd.Source }
-  if ($nodeExe -and -not $npmExe) {
+  if ($nodeExe) {
     $nodeFolder = Split-Path -Parent $nodeExe
-    foreach ($candidate in @('npm.cmd', 'npm.exe')) {
-      $npmSibling = Join-Path $nodeFolder $candidate
+    foreach ($npmLauncher in @('npm.cmd', 'npm.exe')) {
+      $npmSibling = Join-Path $nodeFolder $npmLauncher
       if (Test-Path -LiteralPath $npmSibling) { $npmExe = $npmSibling; break }
     }
+  }
+  if ($nodeExe -and -not $npmExe) {
+    throw "Node.js was found at '$nodeExe', but npm.cmd/npm.exe is missing next to it. Repair Node.js and retry. The existing panel was not changed."
   }
   if ($nodeExe -and $npmExe) {
     $nodeFrom = 'PATH'
@@ -287,7 +344,7 @@ try {
       $nodeExe = $privateNode
       $nodeFrom = 'private'
     }
-    if (-not $npmExe -and (Test-Path -LiteralPath $privateNpm)) { $npmExe = $privateNpm }
+    if (-not $npmExe -and $nodeExe -eq $privateNode -and (Test-Path -LiteralPath $privateNpm)) { $npmExe = $privateNpm }
   }
 
   if ($nodeExe -and $npmExe) {
@@ -312,10 +369,12 @@ try {
         throw "nodejs.org published no SHA-256 for $zipName, so the download was not trusted."
       }
       $expectedSha = $Matches[1].ToLowerInvariant()
-      $zip = Join-Path $env:TEMP $zipName
+      $zip = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N') + '-' + $zipName)
       Say ("downloading Node.js $nodeVer")
       Save-HttpsFile ("https://nodejs.org/dist/$nodeVer/$zipName") $zip
-      $actualSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+      $shaTool = [Security.Cryptography.SHA256]::Create()
+      try { $actualSha = [BitConverter]::ToString($shaTool.ComputeHash([IO.File]::ReadAllBytes($zip))).Replace('-', '').ToLowerInvariant() }
+      finally { $shaTool.Dispose() }
       if ($actualSha -ne $expectedSha) { throw 'The Node.js download did not match its published SHA-256.' }
       $stage = Join-Path $env:TEMP ("vb-node-" + [guid]::NewGuid().ToString('N'))
       [IO.Compression.ZipFile]::ExtractToDirectory($zip, $stage)
@@ -349,8 +408,11 @@ Nothing was copied into the extension folder.
   $npmLabel = ''
   if ($nodeExe) { try { $nodeLabel = [string](& $nodeExe --version) } catch { $nodeLabel = '' } }
   if ($npmExe) { try { $npmLabel = [string](& cmd.exe /c ('"' + $npmExe + '" --version')) } catch { $npmLabel = '' } }
-  if (-not $nodeExe -or -not $nodeLabel) {
+  if (-not $nodeExe -or $nodeLabel -notmatch '^v(\d+)\.(\d+)\.') {
     throw "Node.js could not be started from '$nodeExe'. Nothing was copied into the extension folder."
+  }
+  if ([int]$Matches[1] -lt 22 -or ([int]$Matches[1] -eq 22 -and [int]$Matches[2] -lt 12)) {
+    throw "Node.js $nodeLabel is unsupported; install Node.js 22.12 or newer. The existing panel was not changed."
   }
   if (-not $npmExe) {
     throw @"
@@ -360,6 +422,9 @@ Reinstall Node.js LTS from https://nodejs.org so that npm comes with it, then ru
 installer again.
 "@
   }
+  if ($LASTEXITCODE -ne 0 -or $npmLabel -notmatch '^\d+\.\d+') {
+    throw "npm at '$npmExe' did not run successfully. The existing panel was not changed."
+  }
   if ($nodeFrom -eq 'private') {
     Step-Ok ("Node.js $nodeLabel (private copy), npm $npmLabel")
   } else {
@@ -368,7 +433,7 @@ installer again.
 
   # ---------------------------------------------------------------- 3. Copy the panel
   Start-Step 3 6 'Copying the panel'
-  New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+  New-Item -ItemType Directory -Force -Path $Candidate | Out-Null
 
   $excludeDirs = @(
     'agent\node_modules',
@@ -409,15 +474,19 @@ installer again.
   if (-not $robocopy) { throw "robocopy not found. Cannot perform safe mirrored install." }
 
   Say 'mirroring runtime files (docs and installers excluded)'
-  $rcArgs = @($Source, $Dest, '/MIR', '/R:2', '/W:1', '/NFL', '/NDL', '/NP', '/XD') + $excludeDirs + @('/XF') + $excludeFiles
-  & robocopy @rcArgs | Out-Null
-  $rc = $LASTEXITCODE
-  # Robocopy exit codes 0-7 are success variants; 8+ is a real failure.
-  if ($rc -ge 8) { throw "robocopy failed with exit code $rc." }
+  foreach ($folder in @('CSXS', 'dist', 'css', 'host', 'js', 'modules', 'agent')) {
+    $from = Join-Path $Source $folder
+    if (-not (Test-Path -LiteralPath $from)) { throw "Installer source is missing $folder." }
+    $to = Join-Path $Candidate $folder
+    $rcArgs = @($from, $to, '/E', '/XJ', '/R:2', '/W:1', '/NFL', '/NDL', '/NP', '/XD') + $excludeDirs + @('/XF') + $excludeFiles
+    & robocopy @rcArgs | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed copying $folder (exit $LASTEXITCODE)." }
+  }
+  Copy-Item -LiteralPath (Join-Path $Source 'index.html') -Destination $Candidate
 
   # Prune development files left behind by older installer versions, which mirrored everything.
   $pruned = 0
-  $stale = @(Get-ChildItem -LiteralPath $Dest -File -ErrorAction SilentlyContinue | Where-Object {
+  $stale = @(Get-ChildItem -LiteralPath $Candidate -File -ErrorAction SilentlyContinue | Where-Object {
     $_.Extension -eq '.md' -or $_.Extension -eq '.cmd' -or $_.Name -eq '.gitignore' -or $_.Name -eq 'install.ps1' -or $_.Name -eq 'install-online.ps1' -or $_.Name -eq 'uninstall.ps1' -or $_.Name -eq 'setup.ps1' -or $_.Name -eq 'setup-menu.ps1'
   })
   foreach ($f in $stale) {
@@ -428,7 +497,7 @@ installer again.
       Note "WARNING: could not remove stale file $($f.FullName): $($_.Exception.Message)" 'Yellow'
     }
   }
-  $copied = @(Get-ChildItem -LiteralPath $Dest -Recurse -File -ErrorAction SilentlyContinue |
+  $copied = @(Get-ChildItem -LiteralPath $Candidate -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notlike '*\node_modules\*' }).Count
   $copyDetail = [string]$copied + ' files present'
   if ($pruned -gt 0) { $copyDetail = $copyDetail + ', ' + $pruned + ' stale removed' }
@@ -437,18 +506,25 @@ installer again.
   # ---------------------------------------------------------------- 4. Agent dependencies
   Start-Step 4 6 'Installing agent dependencies'
   # Agent dependencies are excluded from the copy but required at runtime.
-  $agentDir = Join-Path $Dest 'agent'
+  $agentDir = Join-Path $Candidate 'agent'
   $agentModules = Join-Path $agentDir 'node_modules'
   $puppeteer = Join-Path $agentModules 'puppeteer-core'
   $npmLog = $null
   if (-not (Test-Path (Join-Path $agentDir 'package.json'))) {
-    Step-Skip 'agent\package.json missing'
-    Note 'WARNING: agent\package.json missing in the destination; the vectorizer agent will not start.' 'Yellow'
-  } elseif (Test-Path $puppeteer) {
-    Step-Skip 'already present'
-  } elseif (-not $npmExe) {
+    throw 'Installer payload is missing agent\package.json.'
+  }
+  $oldLock = Join-Path $Dest 'agent\package-lock.json'
+  $newLock = Join-Path $Candidate 'agent\package-lock.json'
+  $sameDependencies = (Test-Path -LiteralPath $oldLock) -and (Test-Path -LiteralPath $newLock) -and
+    ([IO.File]::ReadAllText($oldLock) -eq [IO.File]::ReadAllText($newLock))
+  if (-not $Clean -and $sameDependencies -and (Test-Path -LiteralPath (Join-Path $Dest 'agent\node_modules\puppeteer-core'))) {
+    $oldModules = Join-Path $Dest 'agent\node_modules'
+    & robocopy $oldModules $agentModules /E /R:1 /W:1 /NFL /NDL /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw 'Could not stage the existing agent dependencies.' }
+  }
+  if (-not $npmExe) {
     throw 'npm was not found, so the agent dependencies cannot be installed. Reinstall Node.js LTS from https://nodejs.org (npm comes with it), then run the installer again.'
-  } else {
+  } elseif (-not (Test-Puppeteer $nodeExe $agentDir)) {
     $npmLog = Join-Path $env:TEMP ("vb-npm-" + [guid]::NewGuid().ToString('N') + ".log")
     # A private Node.js copy is not on PATH; adding its folder for this process only lets
     # npm.cmd (and anything it spawns) find node.exe without editing the user's PATH.
@@ -469,10 +545,10 @@ installer again.
       Get-Content -LiteralPath $npmLog -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host ('    ' + $_) -ForegroundColor DarkGray }
       throw "npm install failed with exit code $npmExit. Fix the cause and re-run install.ps1, or run 'npm install --omit=dev' in $agentDir."
     }
-    if (-not (Test-Path $puppeteer)) {
-      throw "npm install exited 0 but $puppeteer is missing. Delete $agentModules and re-run install.ps1."
-    }
-    Step-Ok 'puppeteer-core installed'
+    if (-not (Test-Puppeteer $nodeExe $agentDir)) { throw 'npm finished but puppeteer-core cannot load. Check the npm output and retry.' }
+    Step-Ok 'puppeteer-core installed and loaded'
+  } else {
+    Step-Skip 'existing puppeteer-core loads correctly'
   }
   if ($npmLog) { Remove-Item -LiteralPath $npmLog -Force -ErrorAction SilentlyContinue }
 
@@ -497,19 +573,45 @@ installer again.
     Step-Skip ('enabled, ' + $regFailed + ' of ' + $csxsVersions.Count + ' keys failed')
   } else {
     Step-Fail 'could not write the registry keys'
+    throw 'Could not enable Adobe CEP (PlayerDebugMode) in the current user registry. The panel was not installed. Check that your account can write HKCU\Software\Adobe\CSXS keys, then retry.'
   }
 
   # ---------------------------------------------------------------- 6. Verify
   Start-Step 6 6 'Verifying the install'
-  $destManifest = Join-Path $Dest 'CSXS\manifest.xml'
+  $destManifest = Join-Path $Candidate 'CSXS\manifest.xml'
   if (-not (Test-Path $destManifest)) { throw "Install verification failed: $destManifest is missing." }
   $manifestText = Get-Content -LiteralPath $destManifest -Raw
   $versionMatch = [regex]::Match($manifestText, 'ExtensionBundleVersion="([^"]+)"')
   $installedVersion = 'unknown'
   if ($versionMatch.Success) { $installedVersion = $versionMatch.Groups[1].Value }
   $required = @('index.html', 'dist\index.html', 'host\core.jsx', 'host\place.jsx', 'js\bridge\host.js', 'agent\run.js')
-  $missing = @($required | Where-Object { -not (Test-Path (Join-Path $Dest $_)) })
+  $missing = @($required | Where-Object { -not (Test-Path (Join-Path $Candidate $_)) })
   if ($missing.Count -gt 0) { throw ("Install verification failed; missing: " + ($missing -join ', ')) }
+  # Commit only after the complete staged candidate has passed validation.
+  if (Test-Path -LiteralPath $Dest) {
+    $maintenance = Join-Path $Source 'installer-maintenance.ps1'
+    if (-not (Test-Path -LiteralPath $maintenance)) { $maintenance = Join-Path $Source 'tools\installer-maintenance.ps1' }
+    if (-not (Test-Path -LiteralPath $maintenance)) { throw 'Installer maintenance helper is missing; the current panel was kept.' }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $maintenance -Action WaitAgent | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'A background agent has not exited; current panel was kept.' }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $maintenance -Action Backup -AllowInvalidSource | Out-Host
+    $backupRc = $LASTEXITCODE
+    if ($backupRc -eq 2) { Note 'WARNING: existing installation is damaged; no validated backup was saved.' 'Yellow' }
+    elseif ($backupRc -ne 0) { throw 'Could not save a validated backup; current panel was kept.' }
+  }
+  if (Test-Path -LiteralPath $Dest) { Move-Item -LiteralPath $Dest -Destination $Backup }
+  try {
+    Move-Item -LiteralPath $Candidate -Destination $Dest
+    $committed = $true
+  } catch {
+    if (Test-Path -LiteralPath $Backup) { Move-Item -LiteralPath $Backup -Destination $Dest }
+    throw
+  }
+  if (Test-Path -LiteralPath $Backup) {
+    try { Remove-InstallerTree $Backup }
+    catch { Note "WARNING: previous panel backup remains at $Backup : $($_.Exception.Message)" 'Yellow' }
+  }
+  $agentModules = Join-Path $Dest 'agent\node_modules'
   $fileCount = @(Get-ChildItem -LiteralPath $Dest -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notlike '*\node_modules\*' }).Count
   Step-Ok ("version $installedVersion, $fileCount files, all required present")
@@ -529,9 +631,12 @@ installer again.
   }
   Write-Host '  The panel shortcut Ctrl+Shift+; (semicolon) works while the panel has focus.' -ForegroundColor DarkGray
   Write-Host ('  Agent dependencies: ' + $agentModules) -ForegroundColor DarkGray
-  Write-Host ('  User data untouched: ' + $RuntimeDir) -ForegroundColor DarkGray
+  Write-Host ('  Artwork, SVGs, settings and profile preserved: ' + $RuntimeDir) -ForegroundColor DarkGray
   Write-Host ''
 } catch {
+  if (-not $committed -and (Test-Path -LiteralPath $Backup) -and -not (Test-Path -LiteralPath $Dest)) {
+    Move-Item -LiteralPath $Backup -Destination $Dest
+  }
   Clear-UiLine
   Write-Host ''
   Write-Host '  Install failed' -ForegroundColor Red
@@ -544,7 +649,13 @@ installer again.
     Write-Host ('  Last step: ' + $script:UiStep.Number + '  ' + $script:UiStep.Title) -ForegroundColor DarkGray
   }
   Write-Host ''
-  Write-Host '  Nothing in Documents\VectorizerBridge was changed.' -ForegroundColor DarkGray
+  Write-Host '  Your artwork, SVGs, settings and profile were kept.' -ForegroundColor DarkGray
+  if ($npmLog -and (Test-Path -LiteralPath $npmLog)) { Write-Host ('  npm log: ' + $npmLog) -ForegroundColor DarkGray }
+  Write-Host ('  Agent log (if the agent ran): ' + (Join-Path $RuntimeDir 'agent-log.txt')) -ForegroundColor DarkGray
   Write-Host ''
   exit 1
+} finally {
+  if (Test-Path -LiteralPath $Candidate) { Remove-InstallerTree $Candidate }
+  if ($mutationLock) { Stop-InstallerActionLog $actionLog }
+  if ($mutationLock) { Exit-InstallerMutation $mutationLock }
 }

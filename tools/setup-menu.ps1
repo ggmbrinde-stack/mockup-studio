@@ -3,8 +3,8 @@
   Started by Install-Mockup-Studio.cmd after it unpacks the embedded payload.
   Installs/updates the panel, removes it, or opens the user's files.
 
-  Everything runs offline from the payload sitting next to this file: no downloads, no
-  repository. Plain (numbered) mode is used automatically when the output is redirected,
+  The payload sits next to this file; Node.js or npm dependencies may need internet.
+  No repository is needed. Plain (numbered) mode is used when output is redirected,
   when the host is not ConsoleHost, or when VB_NO_UI=1 is set.
 #>
 [CmdletBinding()]
@@ -15,9 +15,10 @@ $ErrorActionPreference = 'Stop'
 $script:ExtId = 'com.bestofgifts.vectorizerbridge'
 $script:ExtDir = Join-Path $env:APPDATA ('Adobe\CEP\extensions\' + $script:ExtId)
 $script:RuntimeData = Join-Path $env:USERPROFILE 'Documents\VectorizerBridge'
-$script:BridgeDir = Join-Path $env:LOCALAPPDATA 'MockupStudio\flow-bridge'
-$script:Items = @('Install or update', 'Clean install', 'Remove from this computer', 'Open my files', 'Quit')
+$script:Items = @('Check current installation', 'Repair app', 'Restore previous version', 'Install or update', 'Remove from this computer', 'Open my files', 'Quit')
 $script:Sel = 0
+$script:ExitCode = 0
+$script:LastActionExit = 0
 $script:Unicode = $false
 $script:Ansi = $false
 $script:PlainMode = [bool]$Plain
@@ -102,6 +103,23 @@ function Get-InstalledVersion {
   return 'unknown'
 }
 
+function Get-BundledVersion {
+  $manifest = Join-Path $PSScriptRoot 'CSXS\manifest.xml'
+  if (-not (Test-Path -LiteralPath $manifest)) { return 'unknown' }
+  $m = [regex]::Match([IO.File]::ReadAllText($manifest), 'ExtensionBundleVersion\s*=\s*"([0-9]+(?:\.[0-9]+){0,3})"')
+  if ($m.Success) { return $m.Groups[1].Value }
+  return 'unknown'
+}
+
+function Assert-NoDowngrade {
+  $installed = Get-InstalledVersion
+  $bundled = Get-BundledVersion
+  if (-not $installed -or $installed -eq 'unknown' -or $bundled -eq 'unknown') { return }
+  if ([version]$installed -gt [version]$bundled) {
+    throw "Installed v$installed is newer than bundled v$bundled. Use a newer installer, or Restore previous version to select a saved build. No files were changed."
+  }
+}
+
 function Get-Status {
   $ai = @()
   try { $ai = @(Get-Process -Name Illustrator -ErrorAction SilentlyContinue) } catch { }
@@ -124,7 +142,7 @@ function Render-Header($St) {
   $stateColor = 'dim'
   if ($St.Version) {
     $version = ' ' + $script:G.dot + ' v' + $St.Version
-    $state = 'Installed and ready.'
+    $state = 'Installed; use Check to verify.'
     $stateColor = 'ok'
   }
 
@@ -226,7 +244,8 @@ function Invoke-LocalScript([string]$Name, [string[]]$ExtraArgs = @()) {
   }
   Out-Line ('  ' + $script:C.dim + 'Running ' + $Name + ' ...' + $script:C.reset)
   Out-Line ''
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $file @ExtraArgs
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $file @ExtraArgs | Out-Host
+  $script:LastActionExit = $LASTEXITCODE
   return ($LASTEXITCODE -eq 0)
 }
 
@@ -236,11 +255,7 @@ function Invoke-LocalScript([string]$Name, [string[]]$ExtraArgs = @()) {
 # announcing, because that download needs an internet connection.
 function Get-NodeProblem {
   $node = Get-Command node -ErrorAction SilentlyContinue
-  if ($node) {
-    $npm = Get-Command npm -ErrorAction SilentlyContinue
-    if ($npm) { return '' }
-    return 'Node.js is on PATH, but npm was not found next to it.'
-  }
+  if ($node) { return '' } # install.ps1 validates its sibling npm launcher and version.
   if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')) { return '' }
   return 'Node.js was not found on this PC.'
 }
@@ -251,9 +266,7 @@ function Show-NodeWillInstall([string]$Problem, [switch]$CleanInstall) {
   Out-Line ('  ' + $script:C.text + 'verified) into your own AppData folder. No admin rights, no PATH change.' + $script:C.reset)
   Out-Line ('  ' + $script:C.dim + 'The agent needs it to run; an existing Node.js is used instead and never touched.' + $script:C.reset)
   Out-Line ('  ' + $script:C.dim + 'This download needs an internet connection.' + $script:C.reset)
-  if ($CleanInstall) {
-    Out-Line ('  ' + $script:C.dim + 'If it fails, the panel stays removed: get online and pick option 1 to put it back.' + $script:C.reset)
-  }
+  if ($CleanInstall) { Out-Line ('  ' + $script:C.dim + 'If it fails, your previous panel stays installed.' + $script:C.reset) }
   Out-Line ''
 }
 
@@ -263,21 +276,6 @@ function Open-DataFolder {
     $target = Join-Path $env:USERPROFILE 'Documents'
   }
   try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $target + '"') } catch { }
-}
-
-function Open-ChromeBridge {
-  if (Test-Path -LiteralPath $script:BridgeDir) {
-    try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $script:BridgeDir + '"') } catch { }
-  }
-  $chrome = @(
-    (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe'),
-    (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
-    (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe')
-  ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-  try {
-    if ($chrome) { Start-Process -FilePath $chrome -ArgumentList 'chrome://extensions' }
-    else { Start-Process 'chrome://extensions' }
-  } catch { }
 }
 
 function Get-IllustratorArgs([string]$Question) {
@@ -292,112 +290,104 @@ function Get-IllustratorArgs([string]$Question) {
   return $result
 }
 
-function Invoke-Action([int]$Index) {
-  if ($Index -eq 3) { Open-DataFolder; return }
-  if ($Index -eq 4) { return }
+function Invoke-ActionCore([int]$Index) {
+  if ($Index -eq 5) { Open-DataFolder; return }
+  if ($Index -eq 6) { return }
   if (-not $script:PlainMode) { Clear-Host }
 
   if ($Index -eq 0) {
-    $firstInstall = -not (Get-InstalledVersion)
-    Write-ActionHeader 'Install or update'
-    $nodeProblem = Get-NodeProblem
-    if ($nodeProblem) { Show-NodeWillInstall $nodeProblem }
-    $ask = Get-IllustratorArgs 'Illustrator is open. Install anyway? You must restart it afterwards.'
-    if (-not $ask.Ok) {
-      Out-Line ('  ' + $script:C.dim + 'Cancelled. Close Illustrator and try again.' + $script:C.reset)
-      Start-Sleep -Milliseconds 600
-      return
-    }
-    $ok = Invoke-LocalScript 'install.ps1' $ask.Extra
-    if ($ok) {
-      Out-Line ''
-      Out-Line ('  ' + $script:C.ok + 'Done. Restart Illustrator, then: Window > Extensions > Mockup Studio.' + $script:C.reset)
-      if ($firstInstall) {
-        Out-Line ('  ' + $script:C.dim + 'Opening the Chrome bridge folder and chrome://extensions for the one-time load.' + $script:C.reset)
-        Open-ChromeBridge
-      }
-    } else {
-      Out-Line ''
-      Out-Line ('  ' + $script:C.warn + 'The installer reported a problem. See the messages above.' + $script:C.reset)
-      Out-Line ('  ' + $script:C.dim + 'Nothing in Documents\VectorizerBridge was changed.' + $script:C.reset)
-    }
+    Write-ActionHeader 'Check current installation (read only)'
+    $ok = Invoke-LocalScript 'installer-maintenance.ps1' @('-Action','Check')
+    if ($ok) { $script:ExitCode = 0 }
+    elseif ($script:LastActionExit -eq 2) { $script:ExitCode = 2 }
+    else { $script:ExitCode = 1 }
     Wait-Return
     return
   }
 
   if ($Index -eq 1) {
-    Write-ActionHeader 'Clean install'
-    Out-Line ('  ' + $script:C.text + 'Removes the installed panel, then installs a fresh copy.' + $script:C.reset)
-    Out-Line ('  ' + $script:C.dim + 'Your files in Documents\VectorizerBridge are kept.' + $script:C.reset)
-    Out-Line ''
-    if (-not (Confirm-Action 'Remove the panel and install a clean copy?')) {
-      Out-Line ('  ' + $script:C.dim + 'Cancelled. Nothing was changed.' + $script:C.reset)
-      Start-Sleep -Milliseconds 500
-      return
-    }
-    # Say it before removing anything, so the download is not a surprise after the panel is gone.
+    Write-ActionHeader 'Repair app'
+    [void](Invoke-LocalScript 'installer-maintenance.ps1' @('-Action','Check'))
+    Assert-NoDowngrade
+    Out-Line '  The bundled build shown above will replace the panel. Artwork, SVGs, settings and signed-in profile are kept.'
+    if (-not (Confirm-Action 'Repair using this bundled build?')) { Out-Line '  Cancelled.'; return }
     $nodeProblem = Get-NodeProblem
-    if ($nodeProblem) { Show-NodeWillInstall $nodeProblem -CleanInstall }
-    # Ask about Illustrator before removing anything, so a cancel leaves the old copy intact.
-    $ask = Get-IllustratorArgs 'Illustrator is open. Continue anyway? You must restart it afterwards.'
-    if (-not $ask.Ok) {
-      Out-Line ('  ' + $script:C.dim + 'Cancelled. Nothing was changed. Close Illustrator and try again.' + $script:C.reset)
-      Start-Sleep -Milliseconds 600
-      return
+    if ($nodeProblem) { Show-NodeWillInstall $nodeProblem }
+    $ask = Get-IllustratorArgs 'Illustrator is open. Repair anyway? You must restart it afterwards.'
+    if (-not $ask.Ok) { Out-Line '  Cancelled. Close Illustrator and retry.'; return }
+    $ok = Invoke-LocalScript 'install.ps1' (@('-Clean') + $ask.Extra)
+    if ($ok) { $script:ExitCode = 0; Out-Line '  Repair finished. Restart Illustrator.' }
+    else { $script:ExitCode = 1; Out-Line '  Repair failed. The prior installation was kept.' }
+    Wait-Return
+    return
+  }
+
+  if ($Index -eq 2) {
+    Write-ActionHeader 'Restore previous version'
+    $backupRoot = Join-Path $script:RuntimeData 'backups\installer'
+    $saved = @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.pending-*' } | Sort-Object Name -Descending)
+    if (-not $saved.Count) { Out-Line '  No saved installer backup exists yet. Install or repair once to create one.'; Wait-Return; return }
+    for ($i=0; $i -lt $saved.Count; $i++) {
+      try { $meta = Get-Content -LiteralPath (Join-Path $saved[$i].FullName 'installer-backup.json') -Raw | ConvertFrom-Json
+        $trust = if ($meta.sourceTrust -in @('bundled','matching')) { 'matched source' } else { 'snapshot; original integrity unverified' }
+        Out-Line ('  ' + ($i+1) + '. v' + $meta.version + ', build ' + $meta.build + ' (' + $meta.created + '; ' + $trust + ')') }
+      catch { Out-Line ('  ' + ($i+1) + '. ' + $saved[$i].Name + ' (metadata missing; cannot restore)') }
     }
-    $removed = $true
-    if (Get-InstalledVersion) {
-      $removed = Invoke-LocalScript 'uninstall.ps1'
-    } else {
-      Out-Line ('  ' + $script:C.dim + 'No installed panel found; installing from scratch.' + $script:C.reset)
-      Out-Line ''
-    }
-    if (-not $removed) {
-      Out-Line ''
-      Out-Line ('  ' + $script:C.warn + 'The old copy could not be removed, so nothing was installed.' + $script:C.reset)
-      Out-Line ('  ' + $script:C.dim + 'Close Illustrator and any agent Chrome windows, then try again.' + $script:C.reset)
-      Wait-Return
-      return
-    }
-    Write-ActionHeader 'Clean install - putting the panel back'
+    $answer = Read-Host '  Select backup number (Enter to cancel)'
+    $number = 0
+    if (-not [int]::TryParse([string]$answer,[ref]$number) -or $number -lt 1 -or $number -gt $saved.Count) { Out-Line '  Cancelled.'; return }
+    if (-not (Confirm-Action 'Restore selected build? Illustrator must be closed.')) { Out-Line '  Cancelled.'; return }
+    $ok = Invoke-LocalScript 'installer-maintenance.ps1' @('-Action','Restore','-BackupId',$saved[$number-1].Name)
+    if ($ok) { $script:ExitCode = 0; Out-Line '  Restore complete. Restart Illustrator.' }
+    else { $script:ExitCode = 1; Out-Line '  Restore failed. The current panel was kept.' }
+    Wait-Return
+    return
+  }
+
+  if ($Index -eq 3) {
+    Write-ActionHeader 'Install or update'
+    [void](Invoke-LocalScript 'installer-maintenance.ps1' @('-Action','Check'))
+    Assert-NoDowngrade
+    if (-not (Confirm-Action 'Install the bundled build shown above?')) { Out-Line '  Cancelled.'; return }
+    $nodeProblem = Get-NodeProblem
+    if ($nodeProblem) { Show-NodeWillInstall $nodeProblem }
+    $ask = Get-IllustratorArgs 'Illustrator is open. Install anyway? You must restart it afterwards.'
+    if (-not $ask.Ok) { Out-Line '  Cancelled. Close Illustrator and retry.'; return }
     $ok = Invoke-LocalScript 'install.ps1' $ask.Extra
-    if ($ok) {
-      Out-Line ''
-      Out-Line ('  ' + $script:C.ok + 'Clean install done. Restart Illustrator, then: Window > Extensions > Mockup Studio.' + $script:C.reset)
-    } else {
-      Out-Line ''
-      Out-Line ('  ' + $script:C.warn + 'The installer reported a problem. See the messages above.' + $script:C.reset)
-      Out-Line ('  ' + $script:C.dim + 'Nothing in Documents\VectorizerBridge was changed.' + $script:C.reset)
-    }
+    if ($ok) { $script:ExitCode = 0; Out-Line '  Installed. Restart Illustrator.' }
+    else { $script:ExitCode = 1; Out-Line '  Install failed. The prior installation was kept.' }
     Wait-Return
     return
   }
 
   Write-ActionHeader 'Remove from this computer'
-  $version = Get-InstalledVersion
-  if (-not $version) {
-    Out-Line ('  ' + $script:C.warn + 'The panel is not installed. Nothing to remove.' + $script:C.reset)
-    Wait-Return
-    return
-  }
-  if (-not (Confirm-Action 'Remove Mockup Studio?')) {
-    Out-Line ('  ' + $script:C.dim + 'Cancelled. Nothing was changed.' + $script:C.reset)
-    Start-Sleep -Milliseconds 500
-    return
-  }
+  if (-not (Test-Path -LiteralPath $script:ExtDir)) { Out-Line '  The panel is not installed.'; Wait-Return; return }
+  if (-not (Confirm-Action 'Remove Mockup Studio?')) { Out-Line '  Cancelled.'; return }
   $ok = Invoke-LocalScript 'uninstall.ps1'
-  Out-Line ''
-  if ($ok) {
-    Out-Line ('  ' + $script:C.ok + 'Removed. Your files in Documents\VectorizerBridge were kept.' + $script:C.reset)
-    if (Test-Path -LiteralPath $script:BridgeDir) {
-      Out-Line ('  ' + $script:C.dim + 'The Chrome bridge folder was kept (Chrome still loads it): ' + $script:BridgeDir + $script:C.reset)
-    }
-  } else {
-    Out-Line ('  ' + $script:C.warn + 'The uninstaller reported a problem. See the messages above.' + $script:C.reset)
-  }
+  if ($ok) { $script:ExitCode = 0; Out-Line '  Removed. Artwork, SVGs, settings, profile and saved backups were kept.' }
+  else { $script:ExitCode = 1; Out-Line '  Uninstall failed. See the messages above.' }
   Wait-Return
 }
-
+function Invoke-Action([int]$Index) {
+  if ($Index -eq 0 -or $Index -ge 5) { Invoke-ActionCore $Index; return }
+  $lock = $null
+  $transcribing = $false
+  $log = Join-Path $script:RuntimeData 'installer-log.txt'
+  try {
+    . (Join-Path $PSScriptRoot 'installer-lock.ps1')
+    $lock = Enter-InstallerMutation
+    $transcribing = Start-InstallerActionLog
+    Invoke-ActionCore $Index
+  } catch {
+    $script:ExitCode = 1
+    Out-Line ('  ERROR: ' + $_.Exception.Message)
+    Out-Line ('  Installer log (if started): ' + $log)
+    Wait-Return
+  } finally {
+    Stop-InstallerActionLog $transcribing
+    if ($lock) { Exit-InstallerMutation $lock }
+  }
+}
 # --------------------------------------------------------------------------- main
 
 Initialize-SetupUi
@@ -414,7 +404,7 @@ while ($true) {
   $choice = -1
 
   if ($script:PlainMode) {
-    $answer = Read-Host '  Choose 1-4 (q to quit)'
+    $answer = Read-Host '  Choose 1-7 (q to quit)'
     if ($null -eq $answer) { break }
     $answer = ([string]$answer).Trim()
     if ($answer -eq 'q' -or $answer -eq 'Q') { break }
@@ -438,7 +428,7 @@ while ($true) {
         $script:Sel = ($script:Sel + 1) % $script:Items.Count
         continue
       }
-      if ($key.Key -eq 'Escape') { return }
+      if ($key.Key -eq 'Escape') { exit $script:ExitCode }
       if ($key.Key -eq 'Enter') { $choice = $script:Sel; break }
       $n = 0
       if ([int]::TryParse([string]$key.KeyChar, [ref]$n) -and $n -ge 1 -and $n -le $script:Items.Count) {
@@ -449,6 +439,7 @@ while ($true) {
     }
   }
 
-  if ($choice -eq 4) { return }
+  if ($choice -eq 6) { exit $script:ExitCode }
   Invoke-Action $choice
 }
+exit $script:ExitCode

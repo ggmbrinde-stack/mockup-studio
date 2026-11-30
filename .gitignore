@@ -16,6 +16,7 @@ agent/node_modules/
 *.tmp
 *.bak
 *.zip
+_DRIME_TRANSFER_*/
 .DS_Store
 Thumbs.db
 desktop.ini

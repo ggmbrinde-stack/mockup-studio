@@ -18,7 +18,8 @@ export default defineConfig({
     },
   },
   define: {
-    __VB_BUILD_ID__: JSON.stringify(new Date().toISOString().replace(/[-:T.]/g, "").slice(0, 13)),
+    __VB_BUILD_ID__: JSON.stringify((process.env.VB_BUILD_DATE && Number.isFinite(Date.parse(process.env.VB_BUILD_DATE))
+      ? process.env.VB_BUILD_DATE : new Date().toISOString()).replace(/[-:T.]/g, "").slice(0, 13)),
   },
   resolve: {
     alias: {

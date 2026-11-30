@@ -4,7 +4,7 @@
 .DESCRIPTION
   Stops the warm agent daemon, then removes
   %APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge.
-  Never touches %USERPROFILE%\Documents\VectorizerBridge (user runtime data).
+  Preserves artwork, SVGs, settings and profile in %USERPROFILE%\Documents\VectorizerBridge.
 .PARAMETER RemoveDebugMode
   Also clear PlayerDebugMode for CSXS 9-16 (the versions install.ps1 sets).
 #>
@@ -17,6 +17,14 @@ $ErrorActionPreference = 'Stop'
 $ExtensionId = 'com.bestofgifts.vectorizerbridge'
 $Dest = [IO.Path]::GetFullPath((Join-Path $env:APPDATA "Adobe\CEP\extensions\$ExtensionId")).TrimEnd('\')
 $RuntimeData = [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'Documents\VectorizerBridge')).TrimEnd('\')
+$lockScript = Join-Path $PSScriptRoot 'installer-lock.ps1'
+if (-not (Test-Path -LiteralPath $lockScript)) { $lockScript = Join-Path $PSScriptRoot 'tools\installer-lock.ps1' }
+if (-not (Test-Path -LiteralPath $lockScript)) { throw 'Installer lock helper is missing; current panel was kept.' }
+. $lockScript
+$mutationLock = Enter-InstallerMutation
+$actionLog = $false
+try {
+$actionLog = Start-InstallerActionLog
 
 function Write-Log($msg) {
   Write-Host ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg)
@@ -24,7 +32,17 @@ function Write-Log($msg) {
 
 Write-Log "Mockup Studio uninstaller starting."
 Write-Log "Extension folder target: $Dest"
-Write-Log "User runtime data will NOT be touched: $RuntimeData"
+Write-Log "Artwork, SVGs, settings and profile will be kept: $RuntimeData"
+
+# Use the same recorded-PID stop/wait guard as install and restore. A vanished daemon
+# control file alone does not prove that its Node process or an active job has exited.
+if (Test-Path -LiteralPath $Dest) {
+  $maintenance = Join-Path $PSScriptRoot 'installer-maintenance.ps1'
+  if (-not (Test-Path -LiteralPath $maintenance)) { $maintenance = Join-Path $PSScriptRoot 'tools\installer-maintenance.ps1' }
+  if (-not (Test-Path -LiteralPath $maintenance)) { throw 'Installer maintenance helper is missing; current panel was kept.' }
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $maintenance -Action WaitAgent | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw 'A recorded background agent has not exited; current panel was kept.' }
+}
 
 # Safety guard: only ever delete inside the CEP extensions folder, never runtime data.
 $extRoot = [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'Adobe\CEP\extensions')).TrimEnd('\').ToLowerInvariant()
@@ -50,13 +68,19 @@ if ($aiPids.Count -gt 0) {
 # so deleting underneath it leaves an orphan process and locked files.
 $ctl = Join-Path $Dest 'agent\daemon\ctl.js'
 $node = Get-Command node -ErrorAction SilentlyContinue
+$nodePath = if ($node) { [string]$node.Source } else { Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe' }
 $infoFile = Join-Path $RuntimeData 'agent-daemon.json'
-if ((Test-Path $ctl) -and $node) {
+if ((Test-Path -LiteralPath $infoFile) -and (-not (Test-Path -LiteralPath $ctl) -or -not (Test-Path -LiteralPath $nodePath))) {
+  throw 'A warm agent may be running, but its control script or Node.js is missing. Stop the agent before removing the panel.'
+}
+if ((Test-Path $ctl) -and (Test-Path -LiteralPath $nodePath)) {
   Write-Log "Stopping warm agent daemon (if running) ..."
   try {
-    & node $ctl stop --work $RuntimeData 2>&1 | ForEach-Object { Write-Log "  $_" }
+    & $nodePath $ctl stop --work $RuntimeData 2>&1 | ForEach-Object { Write-Log "  $_" }
+    if ($LASTEXITCODE -ne 0) { throw "Daemon control exited with $LASTEXITCODE." }
   } catch {
-    Write-Log "WARNING: daemon stop failed: $($_.Exception.Message)"
+    if (Test-Path -LiteralPath $infoFile) { throw "Daemon stop failed; keeping the installed panel: $($_.Exception.Message)" }
+    Write-Log "WARNING: daemon control failed but no daemon record remains: $($_.Exception.Message)"
   }
   Start-Sleep -Milliseconds 800
   if (Test-Path $infoFile) { Write-Log "WARNING: $infoFile still exists; the daemon may still be running." }
@@ -67,7 +91,19 @@ if ((Test-Path $ctl) -and $node) {
 
 if (Test-Path $Dest) {
   try {
-    Remove-Item -LiteralPath $Dest -Recurse -Force
+    if ((Get-Item -LiteralPath $Dest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to remove a linked extension folder.' }
+    # Windows PowerShell 5.1 fails partway through deep node_modules paths. Robocopy's
+    # empty mirror handles those paths, leaving an empty directory to remove.
+    $empty = Join-Path $env:TEMP ('ms-empty-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $empty | Out-Null
+    try {
+      & robocopy $empty $Dest /MIR /XJ /R:1 /W:1 /NFL /NDL /NP | Out-Null
+      if ($LASTEXITCODE -ge 8) { throw "robocopy could not clear the extension (exit $LASTEXITCODE)." }
+    } finally {
+      Remove-Item -LiteralPath $empty -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $Dest -Force
+    if (Test-Path -LiteralPath $Dest) { throw 'The extension directory still exists.' }
     Write-Log "Removed extension folder: $Dest"
   } catch {
     throw "Failed to remove '$Dest': $($_.Exception.Message). Close Illustrator and any agent Chrome windows, then retry."
@@ -96,3 +132,7 @@ if ($RemoveDebugMode) {
 }
 
 Write-Log "Uninstall complete. User runtime data preserved: $RuntimeData"
+} finally {
+  Stop-InstallerActionLog $actionLog
+  Exit-InstallerMutation $mutationLock
+}

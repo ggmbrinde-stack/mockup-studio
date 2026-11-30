@@ -70,10 +70,12 @@ export function useBatch() {
     /* scheduleBatch() and batchMaybeFinish() can both reach the last item before React
        commits batch: null. The flag keeps one completion, one history row, one event. */
     b.finished = true;
-    const msg = b.cancelled ? batchLabel("statusBatchCancelled", { ok: b.ok, n: b.total }) : batchLabel("statusBatchDone", { ok: b.ok, n: b.total });
+    const success = !b.cancelled && b.ok === b.total && b.failed === 0 && b.skipped === 0;
+    const statusKey = b.cancelled ? "statusBatchCancelled" : success ? "statusBatchDone" : "statusBatchPartial";
+    const msg = batchLabel(statusKey, { ok: b.ok, n: b.total });
     actions.setStatus(msg);
     actions.setDetail(detail || ("ok " + b.ok + "/" + b.total + (b.failed ? (", failed " + b.failed) : "") + (b.skipped ? (", skipped " + b.skipped) : "")));
-    actions.addHistory(b.cancelled ? "batchFailed" : "batchPlaced", b.docName || "", !b.cancelled && b.failed === 0, msg);
+    actions.addHistory(success ? "batchPlaced" : "batchFailed", b.docName || "", success, msg);
     actions.events.emit("batch:finished", { cancelled: !!b.cancelled, ok: b.ok, failed: b.failed, skipped: b.skipped, total: b.total, docName: b.docName || "" });
     try { evalJsx("VB.restoreBatchNotes()", () => { }); } catch { }
     actions.setState({ batch: null, busy: false, waiting: false, runStartedAt: 0, exportMs: 0 });
@@ -135,7 +137,10 @@ export function useBatch() {
     const task = launchQueueRef.current.shift();
     if (!task) return;
     launchingRef.current = true;
+    let released = false;
     task(() => {
+      if (released) return;
+      released = true;
       launchingRef.current = false;
       setTimeout(runLaunchQueue, 150);
     });
@@ -241,9 +246,10 @@ export function useBatch() {
     if (!b || b.cancelled || token !== live.current.runToken || j.done) return;
     j.agentStartedAt = Date.now();
     const spArg = j.statusPath ? (", " + JSON.stringify(j.statusPath)) : "";
-    enqueueLaunch(() => {
-      if (token !== live.current.runToken || !live.current.batch || live.current.batch.cancelled || j.done) { /* release */ return; }
-      evalJsx(`VB.agentStart('run', ${JSON.stringify(j.pngPath)}${spArg})`, (started: any) => {
+    enqueueLaunch((release: () => void) => {
+      if (token !== live.current.runToken || !live.current.batch || live.current.batch.cancelled || j.done) { release(); return; }
+      try { evalJsx(`VB.agentStart('run', ${JSON.stringify(j.pngPath)}${spArg})`, (started: any) => {
+        release();
         if (token !== live.current.runToken || !live.current.batch || live.current.batch.cancelled) return;
         if (String(started) !== "started") {
           const s = String(started || "");
@@ -256,7 +262,10 @@ export function useBatch() {
         }
         actions.addHistory("batchSent", "#" + (j.index + 1), true, "export " + actions.fmtElapsed(j.exportMs || 0));
         pollBatchJob(j, token);
-      });
+      }); } catch (e) {
+        release();
+        batchFailJob(j, String(e || "agent start failed"), token);
+      }
     });
   }
 

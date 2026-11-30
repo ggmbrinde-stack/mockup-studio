@@ -60,54 +60,9 @@ const ALLOWED_HOSTS = new Set([
 ]);
 const REQUIRED_FILES = ['index.html', 'dist/index.html', 'host/core.jsx', 'host/place.jsx', 'js/bridge/host.js', 'agent/run.js'];
 const MAX_BYTES = 80 * 1024 * 1024;
+const BUILD_INFO = 'build-info.json';
 
-const APPLIER = [
-  'param(',
-  "  [string]$Mode = 'apply',",
-  '  [string]$Source,',
-  '  [string]$Dest,',
-  '  [string]$Backup,',
-  '  [string]$Status,',
-  '  [string]$Version,',
-  '  [string]$Previous',
-  ')',
-  "$ErrorActionPreference = 'Stop'",
-  'function Write-Status([string]$json) {',
-  '  try {',
-  "    $tmp = $Status + '.tmp'",
-  '    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))',
-  '    Move-Item -LiteralPath $tmp -Destination $Status -Force',
-  '  } catch {}',
-  '}',
-  "function Now() { (Get-Date).ToUniversalTime().ToString('o') }",
-  'function Copy-Tree([string]$From, [string]$To) {',
-  '  New-Item -ItemType Directory -Force -Path $To | Out-Null',
-  "  $rc = @($From, $To, '/MIR', '/R:1', '/W:1', '/NFL', '/NDL', '/NP',",
-  "    '/XD', 'agent\\node_modules', 'node_modules', '.git', 'agent-downloads', 'agent-debug', 'vectorizer-profile',",
-  "    '/XF', 'agent-status*.json', 'agent-daemon.json', 'agent-log.txt', 'log.txt', '*.zip')",
-  '  & robocopy @rc | Out-Null',
-  '  if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }',
-  '}',
-  'Start-Sleep -Milliseconds 2000',
-  'try {',
-  "  if ($Mode -eq 'restore') {",
-  '    Copy-Tree $Source $Dest',
-  '    Write-Status (ConvertTo-Json -Compress -InputObject @{ state = "restored"; version = $Version; time = (Now); restart = $true })',
-  '    exit 0',
-  '  }',
-  '  Copy-Tree $Dest $Backup',
-  '  Copy-Tree $Source $Dest',
-  "  $manifest = Join-Path $Dest 'CSXS\\manifest.xml'",
-  '  $text = Get-Content -LiteralPath $manifest -Raw',
-  "  if ($text -notmatch ('ExtensionBundleVersion=\"' + [regex]::Escape($Version) + '\"')) { throw ('installed manifest does not report version ' + $Version) }",
-  '  Write-Status (ConvertTo-Json -Compress -InputObject @{ state = "done"; version = $Version; previous = $Previous; backup = $Backup; restart = $true; time = (Now) })',
-  '} catch {',
-  '  $msg = $_.Exception.Message',
-  '  try { if ($Backup -and (Test-Path $Backup)) { Copy-Tree $Backup $Dest } } catch {}',
-  '  Write-Status (ConvertTo-Json -Compress -InputObject @{ state = "error"; message = $msg; rolledBack = $true; time = (Now) })',
-  '}',
-  ''
-].join('\n');
+const APPLIER = fs.readFileSync(path.join(__dirname, 'update-applier.ps1'), 'utf8');
 
 function writeStatus(file, obj) {
   try {
@@ -172,6 +127,18 @@ function readInstalledVersion(installDir) {
   if (!v) throw new Error('Cannot read the installed version (CSXS/manifest.xml).');
   return v;
 }
+function readBuildInfo(root) {
+  try {
+    const info = JSON.parse(fs.readFileSync(path.join(root, BUILD_INFO), 'utf8'));
+    if (info.format === 1 && /^[0-9a-f]{40}$/.test(info.commit) && Number.isFinite(Date.parse(info.date))) return info;
+  } catch (e) { }
+  return null;
+}
+function installedIdentity(root) {
+  const version = readInstalledVersion(root);
+  const build = readBuildInfo(root);
+  return { version, commit: build ? build.commit : '', date: build ? build.date : '' };
+}
 
 function parseVersion(v) {
   const m = String(v || '').match(/^(\d+)\.(\d+)\.(\d+)$/);
@@ -186,6 +153,39 @@ function compareVersions(a, b) {
 }
 
 function stamp() { return new Date().toISOString().replace(/[:.]/g, '-'); }
+
+function catalogFromReleases(releases, channel) {
+  if (!Array.isArray(releases)) throw new Error('Invalid GitHub release list.');
+  return releases.filter(r => r && !r.draft).map(r => {
+    const tag = String(r.tag_name || '');
+    const sha = /^build-([0-9a-f]{40})$/.exec(tag);
+    if (channel === 'commits' ? (!r.prerelease || !sha) : (r.prerelease || !parseVersion(tag.replace(/^v/, '')))) return null;
+    const name = sha ? 'mockup-studio-build-' + sha[1] + '.zip' : '';
+    const asset = (r.assets || []).find(a => a && a.state === 'uploaded' && /\.zip$/i.test(a.name || '') && (!name || a.name === name));
+    if (!asset) return null;
+    const digest = String(asset.digest || '');
+    if (!/^sha256:[0-9a-f]{64}$/i.test(digest)) return null;
+    const body = String(r.body || '');
+    const commitVersion = /ExtensionVersion: (\d+\.\d+\.\d+)\./.exec(body);
+    const commitDate = /BuildDate: (\d{4}-\d\d-\d\dT[\d:.]+Z)\./.exec(body);
+    if (sha && (!commitVersion || !commitDate || !Number.isFinite(Date.parse(commitDate[1])))) return null;
+    return {
+      id: sha ? 'commit:' + sha[1] : 'stable:' + tag,
+      channel: sha ? 'commits' : 'stable', version: sha ? commitVersion[1] : tag.replace(/^v/, ''),
+      commit: sha ? sha[1] : '', date: sha ? commitDate[1] : '',
+      url: asset.browser_download_url, sha256: digest.slice(7).toLowerCase(),
+      notes: String(r.body || r.name || '').slice(0, 2000),
+    };
+  }).filter(Boolean);
+}
+
+async function listTargets(opts) {
+  if (opts.catalog) return catalogFromReleases(JSON.parse(fs.readFileSync(opts.catalog, 'utf8')), opts.channel);
+  const repo = String(opts.repo || DEFAULT_REPO);
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error('Invalid repository name for updates.');
+  const raw = await get('https://api.github.com/repos/' + repo + '/releases?per_page=100');
+  return catalogFromReleases(JSON.parse(raw.toString('utf8')), opts.channel);
+}
 
 async function resolveRelease(opts, status) {
   // Offline/test release: an explicit version + zip + sha256 skips GitHub entirely.
@@ -221,6 +221,12 @@ async function resolveRelease(opts, status) {
 
 function extract(zipPath, dest) {
   fs.mkdirSync(dest, { recursive: true });
+  const listing = spawnSync('tar', ['-tf', zipPath], { encoding: 'utf8', windowsHide: true });
+  if (listing.status !== 0) throw new Error('Malformed update archive.');
+  for (const name of String(listing.stdout || '').split(/\r?\n/).filter(Boolean)) {
+    const parts = name.replace(/\\/g, '/').split('/');
+    if (name.startsWith('/') || /^[A-Za-z]:/.test(name) || parts.includes('..')) throw new Error('Unsafe archive path.');
+  }
   let r = spawnSync('tar', ['-xf', zipPath, '-C', dest], { windowsHide: true });
   if (r.status === 0) return;
   const q = s => "'" + String(s).replace(/'/g, "''") + "'";
@@ -240,76 +246,145 @@ function findStagedRoot(dir) {
   }
   return null;
 }
+function validateStaged(root, target) {
+  function rejectLinks(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (fs.lstatSync(file).isSymbolicLink()) throw new Error('Archive contains a link.');
+      if (entry.isDirectory()) rejectLinks(file);
+    }
+  }
+  rejectLinks(root);
+  const version = readInstalledVersion(root);
+  if (version !== target.version) throw new Error('Archive manifest version does not match the selected build.');
+  for (const rel of REQUIRED_FILES) if (!fs.existsSync(path.join(root, rel))) throw new Error('Archive is missing ' + rel + '.');
+  const html = fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf8');
+  for (const match of html.matchAll(/(?:src|href)=["']([^"']+)["']/g)) {
+    if (/^(https?:|data:|#)/i.test(match[1])) continue;
+    const file = path.resolve(root, 'dist', match[1]);
+    if (!file.startsWith(path.resolve(root) + path.sep) || !fs.existsSync(file)) throw new Error('Archive has a missing or unsafe panel asset.');
+  }
+  if (target.commit) {
+    const info = readBuildInfo(root);
+    if (!info || info.commit !== target.commit || info.date !== target.date) throw new Error('Archive commit metadata does not match the selected build.');
+  }
+}
+
+function validateBackup(root) {
+  const meta = JSON.parse(fs.readFileSync(path.join(root, 'updater-backup.json'), 'utf8'));
+  if (meta.format !== 1 || meta.version !== readInstalledVersion(root)) throw new Error('Backup identity mismatch.');
+  const expected = meta.files || {};
+  for (const rel of REQUIRED_FILES) if (!expected[rel]) throw new Error('Backup missing ' + rel);
+  const actual = {};
+  function walk(dir, prefix) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? prefix + '/' + entry.name : entry.name;
+      if (/(^|\/)(node_modules|agent-downloads|agent-debug|vectorizer-profile|\.git)(\/|$)/.test(rel) ||
+          /(^|\/)(updater-backup\.json|agent-status[^/]*\.json|agent-daemon\.json|agent-log\.txt|log\.txt)$/.test(rel) || /\.zip$/.test(rel)) continue;
+      const full = path.join(dir, entry.name);
+      if (fs.lstatSync(full).isSymbolicLink()) throw new Error('Backup contains a link.');
+      if (entry.isDirectory()) walk(full, rel);
+      else if (entry.isFile()) actual[rel] = sha256File(full);
+    }
+  }
+  walk(root, '');
+  if (Object.keys(actual).length !== Object.keys(expected).length ||
+      Object.keys(actual).some(rel => actual[rel] !== expected[rel])) throw new Error('Backup file integrity mismatch.');
+  const info = readBuildInfo(root);
+  return { version: meta.version, commit: info ? info.commit : '', date: info ? info.date : '' };
+}
+function listBackups(work) {
+  const base = path.join(work, 'backups');
+  try {
+    return fs.readdirSync(base).filter(name => !name.endsWith('.partial') && /^[0-9A-Za-z_.-]+$/.test(name))
+      .sort().reverse().map(id => {
+        const full = path.join(base, id);
+        try {
+          if (!fs.lstatSync(full).isDirectory()) return null;
+          return { id, valid: true, ...validateBackup(full) };
+        } catch (e) { return { id, valid: false, reason: e.message }; }
+      }).filter(Boolean);
+  } catch (e) { return []; }
+}
 
 function runApplier(args) {
   // Runs to completion so the status file is written before this process exits.
   // Replacing our own .js here is safe: Node already loaded the module.
-  const applier = path.join(os.tmpdir(), 'mockup-update-' + Date.now() + '.ps1');
+  const applier = path.join(os.tmpdir(), 'mockup-update-' + crypto.randomUUID() + '.ps1');
   fs.writeFileSync(applier, APPLIER, 'utf8');
   const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', applier].concat(args), {
     windowsHide: true, encoding: 'utf8'
   });
+  try { fs.unlinkSync(applier); } catch (e) { }
   if (r.error) throw new Error('Could not start the update helper: ' + r.error.message);
   const detail = String(r.stderr || r.stdout || '').trim();
-  if (r.status !== 0) throw new Error('The update helper failed' + (detail ? ': ' + detail.slice(0, 400) : ' (exit ' + r.status + ')'));
+  if (r.status !== 0) {
+    const error = new Error('The update helper failed' + (detail ? ': ' + detail.slice(0, 400) : ' (exit ' + r.status + ')'));
+    try { error.reported = JSON.parse(fs.readFileSync(args[args.indexOf('-Status') + 1], 'utf8')).state === 'error'; } catch (e) { }
+    throw error;
+  }
 }
 
 async function check(opts, status) {
-  const current = readInstalledVersion(opts.install);
-  writeStatus(status, { state: 'checking', current });
-  const rel = await resolveRelease(opts, status);
-  const c = compareVersions(rel.version, current);
-  if (c === null) throw new Error('Cannot compare versions (installed ' + current + ', latest ' + rel.version + ').');
-  if (c > 0) writeStatus(status, { state: 'available', current, latest: rel.version, notes: rel.notes || '' });
-  else writeStatus(status, { state: 'uptodate', current, latest: rel.version, notes: rel.notes || '' });
+  const installed = installedIdentity(opts.install);
+  writeStatus(status, { state: 'checking', current: installed.version, channel: opts.channel });
+  const targets = await listTargets(opts);
+  const backups = listBackups(opts.work);
+  const selected = targets[0];
+  const different = !!selected && (selected.channel === 'commits'
+    ? selected.commit !== installed.commit : selected.version !== installed.version || !!installed.commit);
+  writeStatus(status, { state: !selected ? 'noBuilds' : different ? 'available' : 'uptodate', current: installed.version,
+    installed, channel: opts.channel, latest: selected ? selected.version : installed.version,
+    selectedId: selected ? selected.id : '', targets: targets.map(({ url, sha256, ...display }) => display),
+    notes: selected ? selected.notes : '', backups });
 }
 
 async function apply(opts, status) {
-  const current = readInstalledVersion(opts.install);
-  const rel = await resolveRelease(opts, status);
-  const c = compareVersions(rel.version, current);
-  if (c === null) throw new Error('Cannot compare versions (installed ' + current + ', latest ' + rel.version + ').');
-  if (c <= 0) { writeStatus(status, { state: 'uptodate', current, latest: rel.version }); return; }
-  if (!rel.sha256) throw new Error('This release publishes no SHA-256 checksum; refusing to install unverified code.');
+  const installed = installedIdentity(opts.install);
+  const targets = await listTargets(opts);
+  const rel = targets.find(t => t.id === opts.target);
+  if (!rel) throw new Error('Selected build is no longer published. Check again.');
+  if (!rel.sha256 || !/^[0-9a-f]{64}$/.test(rel.sha256)) throw new Error('Selected build has no valid SHA-256 digest.');
+  if (rel.channel === 'commits' ? rel.commit === installed.commit : rel.version === installed.version && !installed.commit) {
+    writeStatus(status, { state: 'uptodate', current: installed.version, latest: rel.version, channel: opts.channel }); return;
+  }
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mockup-update-'));
-  const zipPath = rel.file || path.join(tmp, 'release.zip');
-  if (!rel.file) {
-    writeStatus(status, { state: 'downloading', current, latest: rel.version });
+  try {
+  const zipPath = opts.zip || path.join(tmp, 'release.zip');
+  if (!opts.zip) {
+    writeStatus(status, { state: 'downloading', current: installed.version, latest: rel.version, targetId: rel.id });
     fs.writeFileSync(zipPath, await get(rel.url));
   }
   const digest = sha256File(zipPath);
   if (digest !== rel.sha256) throw new Error('Checksum mismatch (expected ' + rel.sha256.slice(0, 12) + '..., got ' + digest.slice(0, 12) + '...). The download was corrupted; nothing was changed.');
 
-  writeStatus(status, { state: 'installing', current, latest: rel.version });
   const staging = path.join(tmp, 'staged');
   extract(zipPath, staging);
   const root = findStagedRoot(staging);
   if (!root) throw new Error('The archive does not contain CSXS/manifest.xml.');
-  const stagedVersion = readManifestVersion(path.join(root, 'CSXS', 'manifest.xml'));
-  if (stagedVersion !== rel.version) throw new Error('Archive reports version ' + stagedVersion + ' but the release is ' + rel.version + '.');
-  for (const relPath of REQUIRED_FILES) {
-    if (!fs.existsSync(path.join(root, relPath))) throw new Error('The archive is missing ' + relPath + '.');
+  validateStaged(root, rel);
+  const backup = path.join(opts.work, 'backups', installed.version + '-' + stamp());
+  writeStatus(status, { state: 'installing', current: installed.version, latest: rel.version, backup, targetId: rel.id });
+  runApplier(['-Mode', 'apply', '-Source', root, '-Dest', opts.install, '-Backup', backup, '-Status', status,
+    '-Version', rel.version, '-Previous', installed.version, '-TargetId', rel.id, '-Commit', rel.commit || '',
+    '-ExpectedCurrent', installed.version, '-ExpectedCommit', installed.commit]);
+  } finally {
+    const tempRoot = path.resolve(os.tmpdir()) + path.sep;
+    if (path.resolve(tmp).startsWith(tempRoot)) try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { }
   }
-  const backup = path.join(opts.work, 'backups', current + '-' + stamp());
-  writeStatus(status, { state: 'installing', current, latest: rel.version, backup });
-  runApplier(['-Mode', 'apply', '-Source', root, '-Dest', opts.install, '-Backup', backup, '-Status', status, '-Version', rel.version, '-Previous', current]);
 }
 
 function restore(opts, status) {
-  const backupsDir = path.join(opts.work, 'backups');
-  let names = [];
-  try {
-    names = fs.readdirSync(backupsDir).filter(n => {
-      try { return fs.statSync(path.join(backupsDir, n)).isDirectory(); } catch (e) { return false; }
-    }).sort().reverse();
-  } catch (e) { names = []; }
-  if (!names.length) throw new Error('No previous version is backed up yet.');
-  const src = path.join(backupsDir, names[0]);
-  const version = readManifestVersion(path.join(src, 'CSXS', 'manifest.xml'));
-  if (!version) throw new Error('The newest backup is incomplete (' + names[0] + ').');
-  writeStatus(status, { state: 'installing', restoring: true, version });
-  runApplier(['-Mode', 'restore', '-Source', src, '-Dest', opts.install, '-Status', status, '-Version', version]);
+  const selected = listBackups(opts.work).find(b => b.id === opts.backup && b.valid);
+  if (!selected) throw new Error('Selected backup is invalid or missing.');
+  const installed = installedIdentity(opts.install);
+  const src = path.join(opts.work, 'backups', selected.id);
+  const backup = path.join(opts.work, 'backups', installed.version + '-before-restore-' + stamp());
+  writeStatus(status, { state: 'installing', restoring: true, version: selected.version, targetId: selected.id });
+  runApplier(['-Mode', 'restore', '-Source', src, '-Dest', opts.install, '-Backup', backup, '-Status', status,
+    '-Version', selected.version, '-Previous', installed.version, '-TargetId', selected.id,
+    '-Commit', selected.commit || '', '-ExpectedCurrent', installed.version, '-ExpectedCommit', installed.commit]);
 }
 
 async function main() {
@@ -320,7 +395,10 @@ async function main() {
   const install = args.install || path.resolve(__dirname, '..');
   const status = args.status || (work ? path.join(work, 'agent-update.json') : '');
   if (!work || !status) throw new Error('Missing --work/--status.');
-  const opts = { action, work, install, status, repo: args.repo, version: args.version, zip: args.zip, sha256: args.sha256 };
+  const channel = String(args.channel || 'stable');
+  if (!['stable', 'commits'].includes(channel)) throw new Error('Invalid update channel.');
+  const opts = { action, work, install, status, repo: args.repo, channel, catalog: args.catalog, zip: args.zip,
+    target: args.target, backup: args.backup };
 
   if (action === 'check') return check(opts, status);
   if (action === 'apply') return apply(opts, status);
@@ -334,10 +412,11 @@ if (require.main === module) {
     try { args = parseArgs(process.argv); } catch (x) { }
     const work = args.work || '';
     const status = args.status || (work ? path.join(work, 'agent-update.json') : '');
-    if (status) writeStatus(status, { state: 'error', message: msg });
+    if (status && !e.reported) writeStatus(status, { state: 'error', message: msg });
     try { console.error('update failed: ' + msg); } catch (x) { }
     process.exit(1);
   });
 }
 
-module.exports = { compareVersions, parseVersion, readManifestVersion, APPLIER };
+module.exports = { compareVersions, parseVersion, readManifestVersion, readBuildInfo, installedIdentity,
+  catalogFromReleases, validateStaged, validateBackup, listBackups, check, apply, restore, APPLIER };

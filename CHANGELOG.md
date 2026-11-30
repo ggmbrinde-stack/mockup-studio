@@ -1,5 +1,19 @@
 # Changelog — Mockup Studio
 
+## Installer maintenance (unreleased, 2026-11-28)
+
+- Added read-only installation and bundled-build checks, repair, and selection of validated installer backups by version/build.
+- Backup integrity covers all saved files, including agent dependencies. Restore stages and verifies before replacing files, and rolls back on failure.
+- Wait for recorded background agent processes to exit before swapping the extension folder; never terminate unrelated Node or Chrome processes.
+
+## Installer repair (unreleased, 2026-11-27)
+
+- Stage and verify panel files and loadable agent dependencies before replacing an installation. Clean install keeps the previous panel if dependencies fail.
+- Propagate menu child failures, remove deep `node_modules` paths safely, and use unique CMD extraction paths.
+- Validate Node/npm execution and the minimum Node version; retain checksum verification for official Node LTS downloads.
+- Fail clearly if every Adobe CEP registry write is denied, instead of reporting a working panel.
+- Include the React `dist/` build and referenced assets in the release ZIP; omit the disabled Google Flow Chrome bridge from the CMD.
+
 ## 3.0.7 — 2026-11-27
 
 ### Fixed

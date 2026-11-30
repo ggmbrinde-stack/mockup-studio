@@ -41,6 +41,12 @@ export interface PanelSettings {
 }
 
 export interface UpdateState {
+  channel: "stable" | "commits";
+  targets: Array<{ id: string; version: string; commit: string; date: string; notes: string }>;
+  selectedId: string;
+  backups: Array<{ id: string; valid: boolean; version?: string; commit?: string; date?: string; reason?: string }>;
+  installedCommit: string;
+  selectedBackup: string;
   available: boolean;
   checking: boolean;
   downloading: boolean;
@@ -72,6 +78,7 @@ export interface CoreState {
   daemon: { state: string; busy: boolean; ui?: string; port?: number; workers?: number; token?: string };
   update: UpdateState;
   updateArmed: boolean;
+  updateRestoreArmed: boolean;
   runToken: number;
   bridgeFolder: string;
   batch: any;
@@ -161,6 +168,7 @@ const STATUS_MINI_KEY: Record<string, string> = {
   statusBatch: "statusBatchMini",
   statusBatchProgress: "statusBatchProgressMini",
   statusBatchDone: "statusBatchDoneMini",
+  statusBatchPartial: "statusBatchPartialMini",
   statusBatchCancelled: "statusBatchCancelledMini",
   batchNoItems: "batchNoItemsMini",
   statusPlacingLinked: "statusPlacingLinkedMini",
@@ -233,10 +241,12 @@ export function CoreProvider({ children }: { children: ReactNode }) {
     history: [],
     daemon: { state: "unknown", busy: false },
     update: {
+      channel: "stable", targets: [], selectedId: "", backups: [], installedCommit: "", selectedBackup: "",
       available: false, checking: false, downloading: false, staged: false,
       remoteVersion: "", stagedVersion: "", current: "", statusText: "", notes: "", needsRestart: false, hasBackups: false,
     },
     updateArmed: false,
+    updateRestoreArmed: false,
     runToken: 0,
     bridgeFolder: "",
     batch: null,

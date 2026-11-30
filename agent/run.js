@@ -92,6 +92,21 @@ async function pollStatusFile(statusPath, timeoutMs) {
    only drop the file once it is genuinely stale. */
 const DAEMON_WAIT_MS = 20000;
 const DAEMON_STALE_MS = 3 * 60 * 1000;
+function daemonProcessAlive(info) {
+  const pids = [info && info.pid, info && info.browserPid];
+  return pids.some(pid => {
+    const n = Number(pid);
+    if (!Number.isSafeInteger(n) || n <= 0) return false;
+    try { process.kill(n, 0); return true; }
+    catch (e) { return e && e.code === 'EPERM'; }
+  });
+}
+function forgetExitedDaemon(infoPath, info) {
+  try {
+    const current = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+    if (current.pid === info.pid && current.token === info.token && !daemonProcessAlive(current)) fs.unlinkSync(infoPath);
+  } catch (e) { }
+}
 
 async function waitForDaemonHealth(info, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -106,19 +121,35 @@ async function waitForDaemonHealth(info, timeoutMs) {
 }
 
 async function tryDaemon(args) {
-  if (args['no-daemon'] || args.noDaemon) return null;
+  const noDaemon = args['no-daemon'] || args.noDaemon;
   const work = args.work || (args.profile ? path.dirname(args.profile) : '');
   if (!work) return null;
   const infoPath = path.join(work, 'agent-daemon.json');
   let info;
-  try { info = JSON.parse(fs.readFileSync(infoPath, 'utf8')); } catch (e) { return null; }
-  if (!info || !info.port) return null;
+  try { info = JSON.parse(fs.readFileSync(infoPath, 'utf8')); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    return { state: 'error', message: 'Warm Chrome record is unreadable; cannot confirm the profile is free.' };
+  }
+  if (!info || typeof info !== 'object') return { state: 'error', message: 'Warm Chrome record has no usable identity; profile state is unknown.' };
   if (info.profile && args.profile && path.resolve(info.profile) !== path.resolve(args.profile)) return null;
+  if (noDaemon) {
+    if (info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
+    return { state: 'error', message: 'Warm Chrome may own this profile. Stop it before a one-shot run.' };
+  }
+  if (info.state === 'stopping') {
+    if (info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
+    return { state: 'error', message: 'Warm Chrome is stopping. Wait for its browser to exit before retrying.' };
+  }
+  if (!info.port) {
+    if (info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
+    return { state: 'error', message: 'Warm Chrome is starting or its profile is still in use. Wait for it to stop before retrying.' };
+  }
   const fresh = Number(info.time || 0) > 0 && (Date.now() - Number(info.time || 0)) < DAEMON_STALE_MS;
   const health = await waitForDaemonHealth(info, fresh ? DAEMON_WAIT_MS : 3000);
   if (!health) {
-    if (!fresh) { try { fs.unlinkSync(infoPath); } catch (e) {} }
-    return null;
+    if (info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
+    return { state: 'error', message: 'Warm Chrome is not answering but may still own this profile. Stop it and retry.' };
   }
   const job = {
     png: args.png, out: args.out, profile: args.profile, status: args.status,
@@ -131,9 +162,8 @@ async function tryDaemon(args) {
     try {
       // Short request timeout: daemon should ack quickly (async /run v2) or reply 503.
       const r = await httpJson('POST', info.port, '/run', job, 8000);
-      // 401 means the daemon was restarted since we read its file; fall back to a
-      // one-shot run rather than reporting a job failure.
-      if (r && r.status === 401) return null;
+      // A restarted daemon may own the same profile. Recheck before any fallback.
+      if (r && r.status === 401) return { state: 'error', message: 'Warm Chrome restarted during this run. Retry after it is ready.' };
       if (r && (r.status === 409 || r.status === 503)) {
         try { writeStatus(args.status, { state: 'launching', message: 'Waiting for a warm Chrome slot...', time: Date.now() }); } catch (e) {}
         await new Promise(res => setTimeout(res, 900));
@@ -150,14 +180,14 @@ async function tryDaemon(args) {
       // fails, otherwise the next item in the batch would launch a second Chrome on
       // the same profile (the profile-lock pile-up).
       const stillUp = await waitForDaemonHealth(info, 4000);
-      if (!stillUp) { try { fs.unlinkSync(infoPath); } catch (e2) {} }
-      return null;
+      if (!stillUp && info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
+      return { state: 'error', message: 'Warm Chrome stopped answering while its profile may still be in use. Wait and retry.' };
     }
   }
   return { state: 'error', message: 'Vectorizer daemon stayed busy. Reduce parallel workers or wait, then retry.' };
 }
 
-(async () => {
+async function main() {
   const args = parseArgs(process.argv);
   const t0 = Date.now();
   try {
@@ -168,7 +198,8 @@ async function tryDaemon(args) {
     // Host/launcher writes a "starting" marker; keep status fresh even before daemon/job progress.
     try { writeStatus(args.status, { state: 'starting' }); } catch (e) {}
     let result = null;
-    try { result = await tryDaemon(args); } catch (e) { result = null; }
+    try { result = await tryDaemon(args); }
+    catch (e) { result = { state: 'error', message: 'Could not confirm the warm Chrome profile is free: ' + (e.message || e) }; }
     if (result && result.state) {
       const out = Object.assign({}, result);
       if (!out.time) out.time = Date.now();
@@ -187,4 +218,7 @@ async function tryDaemon(args) {
     try { writeStatus(args.status, { state: 'error', message: msg, time: Date.now() }); } catch (e2) {}
     process.exit(1);
   }
-})();
+}
+
+if (require.main === module) main();
+module.exports = { tryDaemon, daemonProcessAlive };

@@ -14,23 +14,22 @@ vectorizer.ai cannot be embedded (`X-Frame-Options`); the agent drives a hidden 
 ## Requirements
 - Windows 10/11, Illustrator 2025 (29.x) or 2026 (30.x)+
 - Node.js 22.12+ (the agent runs `npm install --omit=dev` on the first install). If none is found, setup downloads a checksum-verified Node.js LTS into `%LOCALAPPDATA%\Programs\nodejs` — no admin, no PATH change, so that first install needs internet.
-- Chrome or Edge (Chrome for the optional Google Flow bridge)
+- Chrome or Edge
 - vectorizer.ai account with downloads enabled (sign in once in-panel)
 
 ## Install
-One file, no git, no admin, nothing to download: **`Install-Mockup-Studio.cmd`** (repo root).
+One file, no git or admin: **`Install-Mockup-Studio.cmd`** (repo root). Internet is needed when Node.js or agent dependencies are missing.
 
-1. Double-click `Install-Mockup-Studio.cmd`. Its menu offers **Install or update**, **Clean install** (removes the old copy first), **Remove from this computer**, **Open my files** and **Quit**; the header shows the version already installed, if any.
-2. Restart Illustrator → **Window > Extensions > Mockup Studio**.
-3. Load the Chrome bridge once (optional, for Google Flow): `chrome://extensions` → Developer mode → Load unpacked → `%LOCALAPPDATA%\MockupStudio\flow-bridge`.
-4. **Sign in to vectorizer.ai** once (profile stored in `Documents\VectorizerBridge\vectorizer-profile`).
+1. Double-click `Install-Mockup-Studio.cmd`. The menu offers **Check current installation**, **Repair app**, **Restore previous version**, **Install or update**, **Remove from this computer**, **Open my files** and **Quit**. Check shows the installed and bundled version/build without changing the panel. Repair installs the bundled build; Restore lets you choose a validated saved build.
+2. Restart Illustrator → **Window > Extensions > Mockup Studio**. Saved backups are checked for missing or changed files; a snapshot of an older build without a trusted reference is labelled accordingly in the menu.
+3. **Sign in to vectorizer.ai** once (profile stored in `Documents\VectorizerBridge\vectorizer-profile`).
 
-The current build is embedded in the `.cmd`, inside a base64 zip. It unpacks to `%TEMP%`, mirrors the runtime files, installs missing agent dependencies, sets `PlayerDebugMode` for CSXS 9-16, verifies the result and deletes the temp copy.
+The current build is embedded in the `.cmd`, inside a base64 zip. It unpacks into a unique temporary folder, stages and verifies the panel and agent dependencies, then replaces the installed extension. It sets `PlayerDebugMode` for CSXS 9-16 and deletes the temp copy.
 
-- Writes only to `%APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge`, `HKCU\Software\Adobe\CSXS.9-16` and `%LOCALAPPDATA%\MockupStudio\flow-bridge`.
-- Never touches `%USERPROFILE%\Documents\VectorizerBridge` (the folder is never deleted either).
+- Writes to `%APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge`, `HKCU\Software\Adobe\CSXS.9-16`, `%USERPROFILE%\Documents\VectorizerBridge\backups\installer` for validated restore copies, and `%LOCALAPPDATA%\Programs\nodejs` only if Node.js must be installed.
+- Keeps settings, profiles, SVGs and artwork in `%USERPROFILE%\Documents\VectorizerBridge`. Stopping a warm agent may clear its temporary `agent-daemon.json` control file.
 - Refuses to run from inside the installed folder.
-- Everything runs offline from the embedded payload; the menu's Remove action runs the same `uninstall.ps1` (user data in `Documents\VectorizerBridge` is kept).
+- The embedded payload works offline if Node.js and the agent dependencies are already available. Remove runs `uninstall.ps1` and keeps user data in `Documents\VectorizerBridge`.
 - After changing the panel, rebuild it: `powershell -ExecutionPolicy Bypass -File tools\build-installer-cmd.ps1`.
 
 **Apply changes:** panel JS/HTML on panel reload; **`host/*.jsx` requires full Illustrator quit/reopen or full extension reload** (ExtendScript cache); `agent/*` changes require stopping/restarting the warm daemon if running. Shortcut changes take effect on panel reload.

@@ -34,7 +34,9 @@ VB.daemonStatus = function () {
     var text = VB.readTextFile(p.work + "/agent-daemon.json");
     if (!text) return VB.toJSON({ state: "stopped" });
     var s = null; try { s = VB.fromJSON(text); } catch (e0) { s = null; }
-    if (!s || !s.port) return VB.toJSON({ state: "stopped" });
+    if (!s) return VB.toJSON({ state: "stopped" });
+    if (s.state === "stopping") return VB.toJSON({ state: "stopping", pid: s.pid || 0 });
+    if (!s.port) return VB.toJSON({ state: s.state === "stopping" ? "stopping" : "starting", pid: s.pid || 0 });
     var age = new Date().getTime() - Number(s.time || 0);
     // The daemon heartbeats agent-daemon.json every minute: 3 min of silence = gone.
     if (!(age >= 0 && age < 3 * 60 * 1000)) return VB.toJSON({ state: "stale" });
@@ -189,21 +191,12 @@ VB.agentStart = function (mode, pngPath, extra) {
 
     if (mode === "login" || mode === "autologin") {
       try {
-        var di = VB.readTextFile(p.work + "/agent-daemon.json");
-        if (di) {
-          try { var df = new File(p.work + "/agent-daemon.json"); if (df.exists) df.remove(); } catch (eDr) {}
-          try {
-            var ds = VB.fromJSON(di); var dPids = [];
-            if (ds && parseInt(ds.pid, 10) > 0) dPids.push(parseInt(ds.pid, 10));
-            if (ds && parseInt(ds.browserPid, 10) > 0 && parseInt(ds.browserPid, 10) !== parseInt(ds.pid, 10)) dPids.push(parseInt(ds.browserPid, 10));
-            if (dPids.length) {
-              var killLines = [];
-              for (var di2 = 0; di2 < dPids.length; di2++) killLines.push("& taskkill.exe /PID " + dPids[di2] + " /T /F 2>&1 | Out-Null");
-              VB._psLaunch(p, "daemon-stop", killLines.join("\r\n"));
-            }
-          } catch (eDs) {}
+        if ((new File(p.work + "/agent-daemon.json")).exists) {
+          var loginStop = VB.agentStart("daemon-stop", "");
+          if (loginStop !== "started") return loginStop;
+          return "error: warm Chrome is stopping. Wait for it to close, then retry sign-in.";
         }
-      } catch (eDaemonStop) {}
+      } catch (eDaemonStop) { return "error: could not confirm warm Chrome stopped."; }
     }
 
     var args = [];
@@ -275,11 +268,23 @@ VB._agentStopPath = function (statusPath) {
 
     var daemonPid = 0;
     try { var di2 = VB.readTextFile(p.work + "/agent-daemon.json"); if (di2) { var ds2 = VB.fromJSON(di2); daemonPid = ds2 ? parseInt(ds2.pid, 10) : 0; } } catch (eDp) { daemonPid = 0; }
-    if (pids.length > 0 && daemonPid > 0 && (agentPid === daemonPid || browserPid === daemonPid || status.daemon === true || status.viaDaemon === true)) {
-      try { var df2 = new File(p.work + "/agent-daemon.json"); if (df2.exists) df2.remove(); } catch (eDr2) {}
-      VB.agentStart("daemon-stop", "");
-      try { var sfD = new File(sp); sfD.encoding = "UTF-8"; if (sfD.open("w")) { sfD.write('{"time":' + (new Date().getTime()) + ',"state":"cancelled","message":"Cancelled (warm daemon stopped)."}'); sfD.close(); } } catch (eCd) {}
-      VB.log("agentStop: cancelled daemon-served run (daemon stopped)");
+    if (status.daemon === true || status.viaDaemon === true || (pids.length > 0 && daemonPid > 0 && (agentPid === daemonPid || browserPid === daemonPid))) {
+      if (daemonPid > 0) {
+        var stopStarted = VB.agentStart("daemon-stop", "");
+        if (stopStarted !== "started") return stopStarted;
+      } else {
+        // Legacy cancellation may already have removed the pointer. Retain the known
+        // process identities as a profile guard; never taskkill an unverified PID.
+        if (agentPid > 0) {
+          try {
+            var guard = new File(p.work + "/agent-daemon.json"); guard.encoding = "UTF-8";
+            if (guard.open("w")) { guard.write(VB.toJSON({ state: "stopping", time: new Date().getTime(), pid: agentPid, browserPid: browserPid > 0 ? browserPid : 0, profile: p.profile })); guard.close(); }
+          } catch (eGuard) { }
+        }
+        return "error: warm Chrome record was missing; wait until its profile is free before retrying.";
+      }
+      try { var sfD = new File(sp); sfD.encoding = "UTF-8"; if (sfD.open("w")) { sfD.write('{"time":' + (new Date().getTime()) + ',"state":"cancelled","message":"Cancelled (warm daemon stop requested)."}'); sfD.close(); } } catch (eCd) {}
+      VB.log("agentStop: cancelled daemon-served run (waiting for verified daemon stop)");
       return "ok";
     }
     var key = VB._statusKey(sp);
@@ -349,11 +354,16 @@ VB.updateBackups = function () {
   } catch (e) { return VB.toJSON({ ok: false, backups: [] }); }
 };
 
-/* action: "check" | "apply" | "restore". Returns "started" or "error: ...". */
-VB.startUpdate = function (action) {
+/* Explicit channel/target selection; never interpolate unchecked launcher arguments. */
+VB.startUpdate = function (action, channel, targetId) {
   try {
     var a = String(action || "");
     if (a !== "check" && a !== "apply" && a !== "restore") return "error: unknown action";
+    var ch = String(channel || "stable");
+    if (ch !== "stable" && ch !== "commits") return "error: unknown channel";
+    var target = String(targetId || "");
+    if (a === "apply" && !/^(stable:v?[0-9]+\.[0-9]+\.[0-9]+|commit:[0-9a-f]{40})$/.test(target)) return "error: invalid target";
+    if (a === "restore" && !/^[A-Za-z0-9_.-]+$/.test(target)) return "error: invalid backup";
     var p = VB.agentPaths();
     var u = VB.updatePaths();
     if (!(new File(u.script)).exists) return "error: update script not found: " + u.script;
@@ -367,6 +377,9 @@ VB.startUpdate = function (action) {
       "--install " + VB.quote(String(VB.extensionPath).replace(/\\/g, "/")),
       "--status " + VB.quote(u.status)
     ].join(" ");
+    updateArgs += " --channel " + ch;
+    if (a === "apply") updateArgs += " --target " + VB.quote(target);
+    if (a === "restore") updateArgs += " --backup " + VB.quote(target);
     var cmd = new File(cmdPath); cmd.encoding = "ASCII";
     if (!cmd.open("w")) return "error: cannot write " + cmdPath;
     cmd.writeln("@echo off");

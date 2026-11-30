@@ -70,7 +70,7 @@ VB.prepareBatch = function (pngLongSide) {
         }
         refs.push(it);
         meta.push({ marker: marker, noteHad: originalNote });
-        items.push({ index: refs.length - 1, typename: it.typename, width: box.width, height: box.height, id: marker });
+        items.push({ index: refs.length - 1, typename: it.typename, width: box.width, height: box.height, union: box, id: marker });
       } catch (e) { VB.log("prepareBatch skip item " + i + ": " + e); }
     }
     if (refs.length === 0) {

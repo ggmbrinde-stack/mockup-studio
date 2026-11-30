@@ -2,10 +2,9 @@
 .SYNOPSIS
   Rebuilds the single-file installer (Install-Mockup-Studio.cmd).
 .DESCRIPTION
-  Packs the runtime extension files, install.ps1, uninstall.ps1, setup-menu.ps1 and the Chrome
-  bridge files into a zip,
+  Packs the runtime extension files, install.ps1, uninstall.ps1 and setup-menu.ps1 into a zip,
   base64-encodes it, and appends it to tools\installer-header.txt. The result is one
-  double-clickable .cmd that installs with no repository and no download.
+  double-clickable .cmd that installs with no repository or release download.
 
   Run this again after changing dist\, host\, js\, agent\, CSXS\ or install.ps1.
 .EXAMPLE
@@ -32,35 +31,28 @@ try {
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
   # Same selection install.ps1 would mirror from the repo, minus development folders.
-  $rcArgs = @(
-    $Repo, $stage, '/E', '/NFL', '/NDL', '/NP', '/R:1', '/W:1',
-    '/XD', '.git', '.opencode', 'node_modules', 'agent-downloads', 'agent-debug', 'vectorizer-profile',
-    'tools', 'docs', 'modern-ui', 'flow-poc', 'simulator', 'native-panel-backup*',
-    '/XF', '*.zip', '*.md', '.gitignore', 'uninstall.ps1', 'agent-log.txt', 'log.txt',
-    '*.log', 'agent-status*.json', 'agent-daemon.json', 'Thumbs.db', 'desktop.ini', '.DS_Store',
-    '*.cmd', 'install-online.ps1'
-  )
-  & robocopy @rcArgs | Out-Null
-  if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+  foreach ($dir in @('CSXS', 'dist', 'css', 'host', 'js', 'modules', 'agent')) {
+    $from = Join-Path $Repo $dir
+    $to = Join-Path $stage $dir
+    if (-not (Test-Path -LiteralPath $from)) { throw "Missing runtime folder: $from" }
+    & robocopy $from $to /E /XJ /NFL /NDL /NP /R:1 /W:1 /XD node_modules agent-downloads agent-debug vectorizer-profile /XF *.md *.zip *.log agent-status*.json agent-daemon.json | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $dir with exit code $LASTEXITCODE" }
+  }
+  Copy-Item -LiteralPath (Join-Path $Repo 'index.html') -Destination $stage
 
-  # The installers, the menu and the Chrome bridge ship inside the payload. setup-menu.ps1
+  # The installers and menu ship inside the payload. setup-menu.ps1
   # lives in tools\ (excluded from the copy above), so it is staged explicitly.
   Copy-Item -LiteralPath (Join-Path $Repo 'install.ps1') -Destination (Join-Path $stage 'install.ps1') -Force
   Copy-Item -LiteralPath (Join-Path $Repo 'uninstall.ps1') -Destination (Join-Path $stage 'uninstall.ps1') -Force
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup-menu.ps1') -Destination (Join-Path $stage 'setup-menu.ps1') -Force
-  $bridgeSource = Join-Path $Repo 'flow-poc\extension'
-  if (Test-Path -LiteralPath $bridgeSource) {
-    $bridgeDest = Join-Path $stage 'bridge'
-    New-Item -ItemType Directory -Force -Path $bridgeDest | Out-Null
-    Copy-Item -Path (Join-Path $bridgeSource '*') -Destination $bridgeDest -Force
-  } else {
-    Write-Warning "flow-poc\extension not found; the Chrome bridge will not be bundled."
-  }
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'installer-maintenance.ps1') -Destination (Join-Path $stage 'installer-maintenance.ps1') -Force
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'backup-manifest.cjs') -Destination (Join-Path $stage 'backup-manifest.cjs') -Force
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'installer-lock.ps1') -Destination (Join-Path $stage 'installer-lock.ps1') -Force
 
   # Fail here instead of shipping a payload the installer would reject.
   $required = @('index.html', 'CSXS\manifest.xml', 'dist\index.html', 'host\core.jsx',
     'host\place.jsx', 'js\bridge\host.js', 'agent\run.js', 'install.ps1', 'uninstall.ps1',
-    'setup-menu.ps1')
+    'setup-menu.ps1', 'installer-maintenance.ps1', 'backup-manifest.cjs', 'installer-lock.ps1')
   $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $stage $_)) })
   if ($missing.Count -gt 0) { throw ("Payload incomplete, missing: " + ($missing -join ', ')) }
 

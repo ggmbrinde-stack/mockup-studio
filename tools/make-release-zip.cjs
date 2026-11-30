@@ -15,7 +15,7 @@ const path = require('path');
 const zlib = require('zlib');
 
 const ROOT = path.resolve(__dirname, '..');
-const INCLUDE = ['CSXS', 'css', 'host', 'js', 'modules', 'agent', 'index.html'];
+const INCLUDE = ['CSXS', 'dist', 'css', 'host', 'js', 'modules', 'agent', 'index.html'];
 const SKIP_DIRS = new Set(['node_modules', '.git', 'agent-downloads', 'agent-debug', 'vectorizer-profile']);
 const SKIP_EXT = new Set(['.md', '.zip']);
 
@@ -54,11 +54,28 @@ function collect(rel, out) {
   out.push({ name: rel, data: fs.readFileSync(abs), mtime: stat.mtime });
 }
 
-function build(outPath) {
+function build(outPath, buildInfo) {
   const entries = [];
   for (const item of INCLUDE) {
     if (!fs.existsSync(path.join(ROOT, item))) throw new Error('missing runtime file/folder: ' + item);
     collect(item, entries);
+  }
+  if (buildInfo) {
+    if (!/^[0-9a-f]{40}$/.test(buildInfo.commit) || !Number.isFinite(Date.parse(buildInfo.date))) throw new Error('invalid commit build metadata');
+    entries.push({ name: 'build-info.json', data: Buffer.from(JSON.stringify({ format: 1, commit: buildInfo.commit, date: buildInfo.date }) + '\n'), mtime: new Date(buildInfo.date) });
+    // A rerun for the same commit must produce the same archive digest.
+    for (const entry of entries) entry.mtime = new Date(buildInfo.date);
+  }
+  const names = new Set(entries.map(e => e.name.replace(/\\/g, '/')));
+  for (const required of ['dist/index.html', 'agent/run.js', 'host/core.jsx', 'CSXS/manifest.xml']) {
+    if (!names.has(required)) throw new Error('missing required archive entry: ' + required);
+  }
+  const html = fs.readFileSync(path.join(ROOT, 'dist', 'index.html'), 'utf8');
+  for (const match of html.matchAll(/(?:src|href)=["']([^"']+)["']/g)) {
+    const ref = match[1];
+    if (/^(?:https?:|data:|#)/i.test(ref)) continue;
+    const resolved = path.posix.normalize(path.posix.join('dist', ref));
+    if (!names.has(resolved)) throw new Error('missing panel asset: ' + resolved);
   }
   if (entries.length > 65534) throw new Error('too many entries for a non-zip64 archive');
 
@@ -136,7 +153,10 @@ if (require.main === module) {
   try {
     const version = manifestVersion();
     const out = process.argv[2] || path.join(ROOT, 'mockup-studio-' + version + '.zip');
-    const count = build(out);
+    const commit = process.argv[3];
+    const date = process.argv[4];
+    if (!!commit !== !!date) throw new Error('commit builds require a full SHA and ISO build date');
+    const count = build(out, commit ? { commit, date } : null);
     console.log('built ' + path.basename(out) + ' (' + count + ' files, version ' + version + ')');
   } catch (e) {
     console.error('zip build failed: ' + (e && e.message ? e.message : e));
