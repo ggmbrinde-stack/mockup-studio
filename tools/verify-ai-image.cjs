@@ -59,7 +59,7 @@ check('the host loads it after the exporter and before the agent', () => {
 
 check('the source image reuses the existing exporter', () => {
   assert.ok(/VB\.exportSelection\(pngLongSide, out\)/.test(host), 'the source is not exported through VB.exportSelection');
-  assert.ok(/VB\.exportSelection = function \(pngLongSide, outPath\)/.test(exporter), 'exportSelection has no output path');
+  assert.ok(/VB\.exportSelection = function \(pngLongSide, outPath(, pixelLimit)?\)/.test(exporter), 'exportSelection has no output path');
   assert.ok(/outPath && String\(outPath\)\.length/.test(exporter), 'exportSelection ignores the output path');
   /* No second export path: PNG24 options and the pixel budget must not be duplicated. */
   assert.ok(host.indexOf('ExportOptionsPNG24') < 0, 'ai.jsx duplicates the PNG export options');

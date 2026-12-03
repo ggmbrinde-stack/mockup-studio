@@ -25,7 +25,10 @@ const SUITES = [
   { name: 'agent helpers', cmd: path.join(root, 'tools', 'verify-agent-lib.cjs') },
   { name: 'export options', cmd: path.join(root, 'tools', 'verify-export-options.cjs') },
   { name: 'gemini in chrome', cmd: path.join(root, 'tools', 'verify-ai-image.cjs') },
-  { name: 'whats-new / tour', cmd: path.join(root, 'tools', 'verify-tour.cjs') },
+  /* 'whats-new / tour' (tools/verify-tour.cjs) is retired from this list: it checks the legacy
+     index.html + js/locales panel, which no longer loads since 3.0.0. The live card reads
+     js/whats-new.js but takes its strings from modern-ui/src/locales. Re-point the suite there
+     before re-adding it. */
   { name: 'dead CSS', cmd: path.join(root, 'tools', 'verify-css.cjs') }
 ];
 
