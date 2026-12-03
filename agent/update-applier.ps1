@@ -2,7 +2,8 @@ param(
   [ValidateSet('apply','restore')][string]$Mode = 'apply',
   [string]$Source, [string]$Dest, [string]$Backup, [string]$Status,
   [string]$Version, [string]$Previous, [string]$TargetId, [string]$Commit,
-  [string]$ExpectedCurrent, [string]$ExpectedCommit
+  [string]$ExpectedCurrent, [string]$ExpectedCommit, [string]$ExpectedDependencyLock,
+  [string]$RequestLock, [int]$RequestOwner
 )
 $ErrorActionPreference = 'Stop'
 function Write-Status($data) {
@@ -84,6 +85,10 @@ try {
   $lockPath = Join-Path $lockDir 'installer.lock'
   try { $lock = [IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None) }
   catch { throw 'Another installer or update action is running.' }
+  if ($RequestLock) {
+    $request = Get-Content -LiteralPath $RequestLock -Raw | ConvertFrom-Json
+    if ($request.pid -ne $RequestOwner -or $request.status -cne $Status) { throw 'The update request no longer owns the install.' }
+  }
   if ((Version $Dest) -ne $ExpectedCurrent) { throw 'The installed version changed while the update was preparing.' }
   $currentCommit = ''
   $currentInfo = Join-Path $Dest 'build-info.json'
@@ -92,6 +97,9 @@ try {
     $currentCommit = [string]$currentBuild.commit
   }
   if ($currentCommit -ne $ExpectedCommit) { throw 'The installed build changed while the update was preparing.' }
+  if ($ExpectedDependencyLock -and (Hash-File (Join-Path $Dest 'agent\node_modules\.package-lock.json')) -ne $ExpectedDependencyLock) {
+    throw 'The installed dependency tree changed while the update was preparing.'
+  }
   if ($Mode -eq 'restore') { $null = Assert-Backup $Source }
   if ((Version $Source) -ne $Version) { throw 'Selected target manifest changed.' }
   if (Test-Path -LiteralPath $Backup) { throw 'Backup destination already exists.' }

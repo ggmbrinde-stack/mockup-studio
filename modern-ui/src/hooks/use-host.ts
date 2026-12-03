@@ -131,12 +131,14 @@ export const loadHost = (callback: (result: string) => void): void => {
     ext + "/host/core.jsx",
     ext + "/host/batch.jsx",
     ext + "/host/export.jsx",
-    ext + "/host/place.jsx",
     ext + "/host/import.jsx",
+    ext + "/host/place.jsx",
     // Gemini Image Editor host code is disabled (Magnific will replace it).
     // Preserved on disk at host/ai.jsx for future re-enablement.
     // ext + "/host/ai.jsx",
     ext + "/host/agent.jsx",
+    ext + "/host/magnific.jsx",
+    ext + "/host/reports.jsx",
     ext + "/host/watch.jsx",
   ];
 

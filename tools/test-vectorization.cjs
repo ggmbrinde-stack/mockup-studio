@@ -61,7 +61,7 @@ function host(selection) {
 }
 
 function panel(h, options = {}) {
-  const history = [], events = [], placements = [], launches = [], pendingLaunch = [];
+  const history = [], events = [], placements = [], launches = [], pendingLaunch = [], reports = [];
   const live = {
     runToken: 0, busy: false, waiting: false, login: false, batch: null,
     bridgeFolder: 'C:/test', agentPaths: { run: 'run', profile: 'profile', out: 'out' },
@@ -114,9 +114,10 @@ function panel(h, options = {}) {
     setTimeout: later, clearTimeout() {}, Date, console, ...react,
     useCore: () => ({ actions }),
     useHost: () => ({ hostOk: true, evalJsx, parseResult: (s) => JSON.parse(s), friendlyError: (s) => s }),
+    recordBugReport: (stage, code) => reports.push({ stage, code }),
   });
   const hook = module.exports.useBatch();
-  return { hook, live, history, events, placements, launches, pendingLaunch, setMode: (m) => { resultMode = m; } };
+  return { hook, live, history, events, placements, launches, pendingLaunch, reports, setMode: (m) => { resultMode = m; } };
 }
 
 function item(left, top, width, height) { return { box: { left, top, width, height } }; }
@@ -135,6 +136,7 @@ for (const warm of [false, true]) {
   assert.equal(p.placements[0].batchIndex, 0);
   assert.equal(p.placements[0].hideOriginal, true);
   assert.equal(summary(p).success, true);
+  assert.equal(p.reports.length, 0);
   h.doc.selection = selection;
   run(p);
   assert.equal(p.placements.length, 3);
@@ -156,6 +158,8 @@ for (const mode of ['agentError', 'placeError', 'launchError']) {
   assert.equal(summary(p).success, false);
   assert.equal(summary(p).type, 'batchFailed');
   assert.equal(p.live.status, 'statusBatchPartial');
+  assert.equal(p.reports.length, 1);
+  assert.equal(p.reports[0].stage, mode === 'placeError' ? 'placement' : 'agent');
   p.setMode('ok');
   run(p);
   assert.equal(summary(p).success, true);
@@ -171,6 +175,7 @@ for (const mode of ['agentError', 'placeError', 'launchError']) {
   assert.equal(summary(p).success, false);
   assert.equal(p.live.status, 'statusBatchPartial');
   assert.equal(p.placements.length, 0);
+  assert.deepEqual(p.reports, [{ stage: 'bounds', code: 'empty_bounds' }]);
   console.log('ok missing bounds skipped, never successful');
 }
 
@@ -228,4 +233,25 @@ for (const warm of [false, true]) {
   const payload = { svgPath: 'C:/test/out.svg', union: item(1, 20, 10, 10).box, docFullName: 'C:/art.ai', batchIndex: 0, batchJobId: 'one' };
   assert.equal(JSON.parse(VB.placeSVG(encodeURIComponent(JSON.stringify(payload)))).error, 'docChanged');
   console.log('ok real host place rejects changed source document before touching SVG');
+}
+
+{
+  const hostSource = fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-host.ts'), 'utf8');
+  const order = [...hostSource.matchAll(/ext \+ "\/host\/(import|place)\.jsx"/g)].map(m => m[1] + '.jsx');
+  assert.equal(order.length, 2, 'expected both compatibility and active placement scripts');
+  const reads = [];
+  function FileStub() {
+    this.exists = true;
+    this.open = () => true;
+    this.close = () => true;
+    this.read = n => { reads.push(n); return '<svg xmlns="http://www.w3.org/2000/svg"/>'; };
+  }
+  const doc = { name: 'art.ai', fullName: 'C:/art.ai', layers: [] };
+  const VB = { fromJSON: JSON.parse, toJSON: JSON.stringify, log() {}, isDocEditable: () => true };
+  const ctx = { $: { global: { VB }, sleep() {} }, app: { documents: [doc], activeDocument: doc }, File: FileStub, decodeURIComponent, String, Number, parseInt, isFinite, Error };
+  for (const name of order) vm.runInNewContext(fs.readFileSync(path.join(root, 'host', name), 'utf8'), ctx);
+  const payload = { svgPath: 'C:/test/out.svg', union: { left: 1, top: 20, width: 10, height: 10 }, docFullName: doc.fullName };
+  VB.placeSVG(encodeURIComponent(JSON.stringify(payload)));
+  assert.deepEqual(reads, [256], 'active placement must inspect only the SVG header');
+  console.log('ok actual host load order keeps bounded SVG preflight');
 }

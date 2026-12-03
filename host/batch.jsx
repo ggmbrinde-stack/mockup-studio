@@ -144,7 +144,7 @@ VB.prepareBatch = function (pngLongSide) {
         var fit = VB.exportResolution(size, tempUnion.width, tempUnion.height);
         exportOpts.resolution = fit.resolution;
         tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
-        if (!pngFile.exists || pngFile.length < 10) throw new Error("exportFailed");
+        if (!pngFile.exists || pngFile.length < 10) throw new Error("exportFailed: PNG " + (pngFile.exists ? "too short (" + pngFile.length + " bytes)" : "missing"));
         var byteGuard = 0;
         while (pngFile.length > VB.MAX_INPUT_BYTES && fit.resolution > 8 && byteGuard < 3) {
           byteGuard++;
@@ -153,7 +153,7 @@ VB.prepareBatch = function (pngLongSide) {
           try { pngFile.remove(); } catch (rmE) { }
           tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
         }
-        if (!pngFile.exists || pngFile.length < 10) throw new Error("exportFailed");
+        if (!pngFile.exists || pngFile.length < 10) throw new Error("exportFailed: PNG " + (pngFile.exists ? "too short (" + pngFile.length + " bytes)" : "missing"));
         VB.log("prepareBatch item " + ei + " resolution=" + fit.resolution + " px=" + fit.pixels);
         pngPaths.push(pngFile.fsName);
         items[ei].pngPath = pngFile.fsName;

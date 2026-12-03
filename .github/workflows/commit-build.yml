@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: commit-build-publish
+  group: commit-build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -84,45 +84,11 @@ jobs:
           }
           if ($failures) { throw "$failures commit build(s) failed; nothing will be published" }
           [IO.File]::WriteAllText((Join-Path $stage 'manifest.json'), (ConvertTo-Json -Depth 4 -InputObject @($items)), (New-Object System.Text.UTF8Encoding($false)))
+          $provenance = @{ schema=1; repository=$env:GITHUB_REPOSITORY; branch='develop'; event='push'; before=$env:BEFORE_SHA; after=$after; runId=[string]$env:GITHUB_RUN_ID }
+          [IO.File]::WriteAllText((Join-Path $stage 'push.json'), (ConvertTo-Json -Compress -InputObject $provenance), (New-Object System.Text.UTF8Encoding($false)))
       - uses: actions/upload-artifact@v4
         with:
           name: verified-commit-builds
           path: ${{ runner.temp }}/commit-builds/*
           if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
-    runs-on: windows-latest
-    environment: commit-build-publish
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - uses: actions/download-artifact@v4
-        with:
-          name: verified-commit-builds
-          path: ${{ runner.temp }}/commit-builds
-      - name: Publish or resume exact-SHA releases
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BEFORE_SHA: ${{ github.event.before }}
-        run: node tools/publish-commit-builds.cjs "$env:RUNNER_TEMP/commit-builds"
-      - name: Retain newest 20 commit builds
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -o pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate --jq '.[] | select(.prerelease and (.tag_name | test("^build-[0-9a-f]{40}$"))) | .tag_name' | tail -n +21 | while read -r tag; do
-            gh release delete "$tag" --yes --cleanup-tag
-          done
+          retention-days: 7

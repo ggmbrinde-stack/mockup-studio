@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCore } from "../context/core-context";
+import { startSignIn } from "../lib/sign-in-handover";
 
 const KEY = "vb_setup_done";
 const TOTAL = 2;
@@ -16,6 +17,8 @@ export function SetupWizard() {
   const openerRef = useRef<HTMLElement | null>(null);
   const signInitRef = useRef(false);
   const autoRef = useRef({ tried: false, busy: false, timer: null as any });
+  const signRequest = useRef<ReturnType<typeof startSignIn> | null>(null);
+  const signGeneration = useRef(0);
 
   const isDone = useCallback((): boolean => {
     try { return localStorage.getItem(KEY) === "1"; } catch { return true; }
@@ -28,6 +31,9 @@ export function SetupWizard() {
   const adminCfg = useCallback((): any => (window as any).VBADMIN || {}, []);
 
   const clearTimer = useCallback(() => {
+    signGeneration.current++;
+    signRequest.current?.cancel();
+    signRequest.current = null;
     if (autoRef.current.timer) { try { clearTimeout(autoRef.current.timer); } catch { } autoRef.current.timer = null; }
   }, []);
 
@@ -39,6 +45,7 @@ export function SetupWizard() {
   }, [clearTimer]);
 
   const signSuccess = useCallback(() => {
+    signRequest.current = null;
     autoRef.current.busy = false;
     setSignText(actions.t("setupSignInSuccess") || "Signed in.");
     setSignState("success");
@@ -55,11 +62,15 @@ export function SetupWizard() {
   /* One poll loop for both paths: the agent status file reports loginWindow/loginClosed
      for a manual sign-in and the autologin run for the studio account. */
   const pollSignIn = useCallback((attempt: number) => {
-    if (attempt > 160) { signFail("timeout"); return; }
+    const generation = signGeneration.current;
+    if (attempt > 160) { clearTimer(); signFail("timeout"); return; }
     autoRef.current.timer = setTimeout(() => {
       const bridge = (window as any).VBPanel?.bridge;
       if (!bridge || !bridge.hostOk) { signFail("no host"); return; }
-      bridge.evalJsx("VB.agentStatus('')", (txt: any) => {
+      const request = signRequest.current;
+      if (!request) return;
+      bridge.evalJsx(request.statusScript, (txt: any) => {
+        if (signGeneration.current !== generation) return;
         let st: any = null;
         try { st = JSON.parse(txt); } catch { st = null; }
         const stateStr = (st && st.state) ? String(st.state) : "";
@@ -71,7 +82,28 @@ export function SetupWizard() {
         pollSignIn(attempt + 1);
       });
     }, 700);
-  }, [signFail, signSuccess]);
+  }, [clearTimer, signFail, signSuccess]);
+
+  const beginSignIn = useCallback((mode: "login" | "autologin") => {
+    if (autoRef.current.busy) return;
+    const bridge = (window as any).VBPanel?.bridge;
+    if (!bridge?.hostOk) { signFail("no host"); return; }
+    autoRef.current.busy = true;
+    const opening = actions.t(mode === "login" ? "setupSignInStatus" : "setupAutoSignIn");
+    setSignText(opening);
+    setSignState("waiting");
+    signRequest.current = startSignIn(bridge.evalJsx, mode, () => {
+      setSignText(actions.t("statusClosingWarmChrome"));
+    }, (result) => {
+      if (result !== "started") {
+        signRequest.current = null;
+        signFail(result === "timeout" ? actions.t("errorWarmChromeHandover") : result);
+        return;
+      }
+      setSignText(opening);
+      pollSignIn(0);
+    });
+  }, [actions, signFail, pollSignIn]);
 
   const beginAutoSignIn = useCallback(() => {
     if (autoRef.current.tried || autoRef.current.busy) return;
@@ -79,31 +111,16 @@ export function SetupWizard() {
     const bridge = (window as any).VBPanel?.bridge;
     if (!bridge || !bridge.hostOk) return;
     autoRef.current.tried = true;
-    autoRef.current.busy = true;
-    setSignText(actions.t("setupAutoSignIn") || "Signing in with the studio account…");
-    setSignState("waiting");
-    bridge.evalJsx("VB.agentStart('autologin','')", (started: any) => {
-      if (String(started || "").indexOf("started") !== 0) { signFail(String(started || "")); return; }
-      pollSignIn(0);
-    });
-  }, [adminCfg, actions, signFail, pollSignIn]);
+    beginSignIn("autologin");
+  }, [adminCfg, beginSignIn]);
 
   const beginManualSignIn = useCallback(() => {
-    const bridge = (window as any).VBPanel?.bridge;
-    if (!bridge || !bridge.hostOk) { signFail("no host"); return; }
-    autoRef.current.busy = true;
-    setSignText(actions.t("setupSignInStatus") || "Opening the sign-in window…");
-    setSignState("waiting");
-    bridge.evalJsx("VB.agentStart('login','')", (started: any) => {
-      if (String(started || "").indexOf("started") !== 0) { signFail(String(started || "")); return; }
-      pollSignIn(0);
-    });
-  }, [signFail, pollSignIn]);
+    beginSignIn("login");
+  }, [beginSignIn]);
 
   const cancelSignIn = useCallback(() => {
     clearTimer();
     autoRef.current.busy = false;
-    try { (window as any).VBPanel?.vectorizer?.cancel?.(); } catch { }
     setSignState("idle");
     setSignText("");
   }, [clearTimer]);

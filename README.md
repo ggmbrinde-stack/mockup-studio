@@ -1,4 +1,8 @@
-# Mockup Studio — Adobe Illustrator panel (v3.0.7)
+# Mockup Studio - Adobe Illustrator panel (v3.0.7)
+
+**Magnific image tools (in development):** Creative 2x/4x upscale and Precision restoration of a selected image or artwork. **Test offline (free)** checks the installed worker and request/response code with a local fake; it never calls Magnific or uses credits. A real run requires an API key available to Illustrator's process and explicit paid-run confirmation. Results are saved in `Documents\VectorizerBridge\magnific\results` and fitted on a new layer in the original document. See [the setup and test notes](docs/MAGNIFIC.md); real Magnific and Illustrator tests remain pending.
+
+The **Bug reports** section saves a small redacted report locally after vectorization or Warm Chrome failures and cancellations. You can inspect and delete reports there. Automatic upload is unavailable until the company provides and approves a secure HTTPS destination, authentication policy and updated consent notice; the preference currently saves local intent only. Reports are kept in `Documents\VectorizerBridge\bug-reports` for at most 30 days or 20 reports. See `docs/BUG_REPORT_PLAN.md` for the exact fields and remaining setup.
 
 > **Development frozen for UI/UX work.** Behavior/flow/contracts are stable; UI/UX changes only. Keep source and `%APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge\` in sync.
 

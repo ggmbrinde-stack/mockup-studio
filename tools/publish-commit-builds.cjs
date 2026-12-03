@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
-// The only script in this workflow that receives release-write credentials.
+// This script must be checked out from protected main by commit-build-publish.yml.
+// Never run a copy from the untrusted develop artifact with release-write credentials.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -71,16 +72,33 @@ function pushedCommits(before, after) {
   const range = before === '0'.repeat(40) ? [after,'--not','origin/main'] : [before + '..' + after];
   return command('git', ['rev-list','--reverse',...range]).trim().split(/\s+/).filter(Boolean);
 }
+function validateProvenance(p, env) {
+  if (!p || p.schema !== 1 || p.repository !== env.GITHUB_REPOSITORY ||
+      p.repository !== env.UPSTREAM_REPOSITORY || p.branch !== 'develop' ||
+      p.branch !== env.UPSTREAM_BRANCH || p.event !== 'push' ||
+      p.event !== env.UPSTREAM_EVENT || p.after !== env.UPSTREAM_SHA ||
+      String(p.runId) !== env.UPSTREAM_RUN_ID ||
+      !/^[0-9a-f]{40}$/.test(p.after || '') ||
+      !/^[0-9a-f]{40}$/.test(p.before || '') ||
+      !/^[1-9][0-9]*$/.test(String(p.runId || '')))
+    throw new Error('Artifact does not match the successful develop push run.');
+  return p;
+}
 function main() {
-  if (process.env.GITHUB_REF !== 'refs/heads/develop' || process.env.GITHUB_EVENT_NAME !== 'push')
-    throw new Error('Publishing is restricted to pushes on develop.');
+  if (process.env.GITHUB_REF !== 'refs/heads/main' || process.env.GITHUB_EVENT_NAME !== 'workflow_run')
+    throw new Error('Publishing must run from the trusted default-branch workflow.');
   const repo = process.env.GITHUB_REPOSITORY || '';
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('Invalid repository identity.');
   const directory = path.resolve(process.argv[2] || '');
+  const provenance = validateProvenance(
+    JSON.parse(fs.readFileSync(path.join(directory, 'push.json'), 'utf8')), process.env);
   const list = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
-  const commits = pushedCommits(process.env.BEFORE_SHA || '', process.env.GITHUB_SHA || '');
+  if (provenance.before !== '0'.repeat(40))
+    command('git', ['merge-base','--is-ancestor',provenance.before,provenance.after]);
+  command('git', ['merge-base','--is-ancestor',provenance.after,'origin/develop']);
+  const commits = pushedCommits(provenance.before, provenance.after);
   if (!Array.isArray(list) || list.length !== commits.length ||
-      list.some((entry, i) => entry.sha !== commits[i])) throw new Error('Artifact commits do not match the protected develop push.');
+      list.some((entry, i) => entry.sha !== commits[i])) throw new Error('Artifact commits do not match the develop push.');
   const targets = list.map(item => validateTarget(item, directory));
   for (const t of targets) {
     command('git', ['merge-base','--is-ancestor',t.sha,'origin/develop']);
@@ -90,4 +108,4 @@ function main() {
 if (require.main === module) {
   try { main(); } catch (e) { console.error(e.message || e); process.exitCode = 1; }
 }
-module.exports = { validateTarget, decideExisting, publishTarget, pushedCommits };
+module.exports = { validateTarget, decideExisting, publishTarget, pushedCommits, validateProvenance };

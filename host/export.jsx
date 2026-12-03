@@ -1,7 +1,7 @@
 ﻿/* Vectorizer Bridge — export current selection as one PNG (single/legacy path). */
 var VB = $.global.VB;
 
-VB.exportSelection = function (pngLongSide, outPath) {
+VB.exportSelection = function (pngLongSide, outPath, pixelLimit) {
   var tempDoc = null;
   var doc = null;
   var docFullName = "";
@@ -76,7 +76,7 @@ VB.exportSelection = function (pngLongSide, outPath) {
     var exportOpts = new ExportOptionsPNG24();
     exportOpts.antiAliasing = true; exportOpts.transparency = true; exportOpts.artBoardClipping = true;
     // Same pixel budget as the batch export: never hand vectorizer.ai more than it accepts.
-    var fit = VB.exportResolution(pngLongSide, tempUnion.width, tempUnion.height);
+    var fit = VB.exportResolution(pngLongSide, tempUnion.width, tempUnion.height, pixelLimit);
     exportOpts.resolution = fit.resolution;
     tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
     if (!pngFile.exists || pngFile.length < 10) return VB.toJSON({ ok: false, error: "exportFailed" });

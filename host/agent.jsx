@@ -1,8 +1,7 @@
 /* Vectorizer Bridge - launches the Node agent that drives vectorizer.ai.
    Illustrator's ExtendScript has no `system` object, so work is started from launcher
-   files instead of a process API. The launcher is PowerShell: Windows 11 ships without
-   VBScript and managed PCs block .vbs outright, which made every agent start vanish with
-   no trace and left the panel waiting for a status that never came.
+   files instead of a process API. A Windows GUI-subsystem launcher starts PowerShell
+   with no console. It does not need VBScript or CEP Node integration.
    v2: per-job status paths + unique launchers for bounded parallel batch
    (same profile; never concurrent Chrome). */
 
@@ -78,39 +77,40 @@ VB.ensureFolder = function (path) {
 VB.quote = function (value) { return '"' + String(value).replace(/"/g, "") + '"'; };
 VB.NODE_MISSING = "Node.js was not found on this PC, so the vectorizer cannot start. Install Node.js LTS from nodejs.org, then run Install-Mockup-Studio.cmd again.";
 
-/* PowerShell body that starts a written .cmd hidden. ExtendScript cannot start a process
-   itself, so the .ps1 is started by a one-line .cmd trampoline (see _psLaunch). */
-VB._startHiddenCmd = function (cmdPath) {
-  return "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','" + String(cmdPath).replace(/\//g, "\\") + "' -WindowStyle Hidden";
+VB._startHiddenProcess = function (executable, args) {
+  return "$start = New-Object System.Diagnostics.ProcessStartInfo\r\n" +
+    "$start.FileName = " + executable + "\r\n" +
+    "$start.Arguments = '" + args.replace(/'/g, "''") + "'\r\n" +
+    "$start.UseShellExecute = $false\r\n$start.CreateNoWindow = $true\r\n" +
+    "$start.RedirectStandardError = $true\r\n" +
+    "$child = [Diagnostics.Process]::Start($start)\r\n" +
+    "[Console]::Error.Write($child.StandardError.ReadToEnd())\r\n$child.WaitForExit()\r\nexit $child.ExitCode";
 };
 
-/* Launch a PowerShell script hidden. VBScript used to do this; Windows 11 no longer
-   ships it by default and some managed PCs block .vbs, so a start could disappear
-   silently. The .ps1 holds the work; a .cmd trampoline starts PowerShell with
-   -WindowStyle Hidden and returns at once, so nothing stays on screen.
-   Returns "ok" or "error: ...". */
+/* A console-free PowerShell process starts this inner CMD without a window. */
+VB._startHiddenCmd = function (cmdPath) {
+  return VB._startHiddenProcess("[IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')",
+    '/d /s /c ""' + String(cmdPath).replace(/\//g, "\\") + '""');
+};
+
+/* The GUI executable and its adjacent .ps1 get a unique shared basename. */
 VB._psLaunch = function (p, key, psBody) {
   try {
     if (!p || !p.work) return "error: no work folder for launcher";
     VB._launchSeq = (VB._launchSeq || 0) + 1;
-    var seq = String(VB._launchSeq);
-    var psPath = p.work + "/agent-" + key + "-" + seq + ".ps1";
+    var stem = p.work + "/agent-" + key + "-" + new Date().getTime() + "-" + VB._launchSeq;
+    var psPath = stem + ".ps1";
+    var launcher = new File(VB.extensionPath + "/agent/hidden-launcher.exe");
+    if (!launcher.exists) return "error: hidden launcher is missing. Repair the Mockup Studio installation.";
     var ps = new File(psPath); ps.encoding = "UTF-8";
     if (!ps.open("w")) return "error: cannot write " + psPath;
-    ps.write("$ErrorActionPreference = 'Continue'\r\n" + String(psBody) + "\r\n");
+    ps.write("\uFEFF$ErrorActionPreference = 'Stop'\r\n" + String(psBody) + "\r\n");
     ps.close();
     var psCheck = new File(psPath);
     if (!psCheck.exists || psCheck.length < 10) return "error: launcher not written: " + psPath;
-    var cmdPath = p.work + "/agent-" + key + "-" + seq + ".cmd";
-    var cmd = new File(cmdPath); cmd.encoding = "ASCII";
-    if (!cmd.open("w")) return "error: cannot write " + cmdPath;
-    cmd.writeln("@echo off");
-    cmd.writeln('start "" /b powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + String(psPath).replace(/\//g, "\\") + '"');
-    cmd.writeln("exit /b 0");
-    cmd.close();
-    var cmdCheck = new File(cmdPath);
-    if (!cmdCheck.exists || cmdCheck.length < 12) return "error: launcher not written: " + cmdPath;
-    cmdCheck.execute();
+    var exe = new File(stem + ".exe");
+    if (!launcher.copy(exe.fsName)) return "error: cannot prepare hidden launcher: " + exe.fsName;
+    if (!exe.execute()) return "error: Windows could not start the hidden launcher: " + exe.fsName;
     VB.log("psLaunch " + key + " (" + psPath + ")");
     return "ok";
   } catch (e) { return "error: " + e; }
@@ -134,12 +134,88 @@ VB._statusKey = function (statusPath) {
   } catch (e) { return "run"; }
 };
 
+VB._signInPaths = function (p, id) {
+  return { status: p.work + "/agent-status-signin-" + id + ".json", cancel: p.work + "/signin-cancel-" + id };
+};
+
+VB.signInStatus = function (id) {
+  if (!/^[a-z0-9-]{1,60}$/.test(id)) return "";
+  return VB.readTextFile(VB._signInPaths(VB.agentPaths(), id).status);
+};
+
+VB._signInActive = function (pending, now) {
+  if (!pending || now >= pending.deadline) return false;
+  if (!pending.launched) return true;
+  try {
+    var status = VB.fromJSON(VB.signInStatus(pending.id));
+    if (status && /^(cancelled|done|error|loginClosed|loginRequired)$/.test(status.state)) return false;
+    if (status && status.state === "signInStarting" && now - Number(status.time) >= 60000) return false;
+  } catch (e) { }
+  return true;
+};
+
+VB.signInHandover = function (mode, id, polling) {
+  if (!/^[a-z0-9-]{1,60}$/.test(id)) return "error: invalid sign-in request";
+  var pending = VB._signInHandover;
+  var now = new Date().getTime();
+  var p = VB.agentPaths();
+  if (mode === "cancel") {
+    if (pending && pending.id === id) {
+      if (!pending.launched) VB._signInHandover = null;
+      else {
+        var cancelFile = new File(VB._signInPaths(p, id).cancel);
+        if (!cancelFile.open("w")) return "error: cannot request sign-in cancellation";
+        cancelFile.close();
+        pending.cancelled = true;
+      }
+    }
+    return "cancelled";
+  }
+  if (mode !== "login" && mode !== "autologin") return "error: invalid sign-in mode";
+  if (pending && pending.launched && pending.id === id) return pending.cancelled ? "cancelled" : "started";
+  if (pending && !VB._signInActive(pending, now)) {
+    VB._signInHandover = null;
+    if (pending.id === id) return "error: Warm Chrome did not release its profile in time. See the agent log and retry.";
+    pending = null;
+  }
+  if (pending && (pending.id !== id || pending.mode !== mode)) return "error: another sign-in is waiting for Warm Chrome";
+  var marker = new File(p.work + "/agent-daemon.json");
+  function launch() {
+    var started = VB.agentStart(mode, "", id);
+    if (started === "started") VB._signInHandover = { id: id, mode: mode, launched: true, deadline: now + 21 * 60 * 1000 };
+    return started;
+  }
+  if (!pending) {
+    if (polling) return "cancelled";
+    if (!marker.exists) return launch();
+    var started = VB.agentStart("daemon-stop", "", id);
+    if (started !== "started") return started;
+    VB._signInHandover = { id: id, mode: mode, deadline: now + 31000 };
+    return "waiting";
+  }
+  var resultPath = p.work + "/signin-stop-" + id + ".json";
+  var raw = VB.readTextFile(resultPath);
+  if (!raw) return "waiting";
+  var result;
+  try { result = VB.fromJSON(raw); } catch (e) { result = null; }
+  VB._signInHandover = null;
+  (new File(resultPath)).remove();
+  if (!result || result.ok !== true || marker.exists) {
+    return "error: Warm Chrome could not release its profile (" + (result && result.state || "unverified") + "). See the agent log and retry.";
+  }
+  return launch();
+};
+
 /* mode: "run" | "login" | "daemon-start" | "daemon-stop" | "daemon-status".
    For "run", extra may be a per-job status JSON path (bounded parallel batch).
    For "daemon-start", extra may be worker count ("1"-"4").
    Returns "started" or "error: ...". */
 VB.agentStart = function (mode, pngPath, extra) {
   try {
+    var now = new Date().getTime();
+    if ((mode === "daemon-start" || mode === "run") && VB._signInActive(VB._signInHandover, now)) {
+      return "error: sign-in is using or waiting for the Warm Chrome profile";
+    }
     var p = VB.agentPaths();
     VB.ensureFolder(p.profile); VB.ensureFolder(p.out); VB.ensureFolder(p.debug); VB.ensureFolder(p.work);
 
@@ -157,6 +233,17 @@ VB.agentStart = function (mode, pngPath, extra) {
     if (!scriptFile.exists) return "error: agent script not found: " + script;
 
     var statusPath = p.status;
+    var signingIn = mode === "login" || mode === "autologin";
+    var signPaths = signingIn && extra && /^[a-z0-9-]{1,60}$/.test(extra) ? VB._signInPaths(p, extra) : null;
+    if (signPaths) statusPath = signPaths.status;
+    if (signingIn || mode === "daemon-start" || mode === "run") {
+      var sign = null;
+      try { sign = VB.fromJSON(VB.readTextFile(p.status)); } catch (eSign) { }
+      if (sign && /^(signInStarting|loginWindow|loginOpen|autoSignIn)$/.test(sign.state)) {
+        var maxSignAge = sign.state === "signInStarting" ? 60000 : 20 * 60 * 1000;
+        if (now - Number(sign.time) < maxSignAge) return "error: sign-in is already in progress";
+      }
+    }
     var customStatus = false;
     if (mode === "run" && extra && String(extra).length > 5) {
       if (VB._isSafeStatusPath(p, extra)) { statusPath = String(extra).replace(/\\/g, "/"); customStatus = (statusPath.toLowerCase() !== String(p.status).replace(/\\/g, "/").toLowerCase()); }
@@ -189,7 +276,7 @@ VB.agentStart = function (mode, pngPath, extra) {
       try { if (statusFile0.exists) statusFile0.remove(); } catch (eS0) {}
     }
 
-    if (mode === "login" || mode === "autologin") {
+    if (signingIn) {
       try {
         if ((new File(p.work + "/agent-daemon.json")).exists) {
           var loginStop = VB.agentStart("daemon-stop", "");
@@ -201,9 +288,9 @@ VB.agentStart = function (mode, pngPath, extra) {
 
     var args = [];
     if (mode === "login") {
-      args.push(VB.quote(script)); args.push("--profile " + VB.quote(p.profile)); args.push("--status " + VB.quote(p.status)); args.push("--window app");
+      args.push(VB.quote(script)); args.push("--profile " + VB.quote(p.profile)); args.push("--status " + VB.quote(statusPath)); args.push("--window app");
     } else if (mode === "autologin") {
-      args.push(VB.quote(script)); args.push("--profile " + VB.quote(p.profile)); args.push("--status " + VB.quote(p.status));
+      args.push(VB.quote(script)); args.push("--profile " + VB.quote(p.profile)); args.push("--status " + VB.quote(statusPath));
       args.push("--config " + VB.quote(p.adminConfig));
     } else if (mode === "daemon-start" || mode === "daemon-stop" || mode === "daemon-status") {
       var ctl = p.agent + "/daemon-ctl.js"; var ctlFile = new File(ctl);
@@ -211,12 +298,14 @@ VB.agentStart = function (mode, pngPath, extra) {
       args.push(VB.quote(ctl)); args.push(mode === "daemon-start" ? "start" : (mode === "daemon-stop" ? "stop" : "status"));
       args.push("--profile " + VB.quote(p.profile)); args.push("--work " + VB.quote(p.work));
       if (mode === "daemon-start" && extra) { var wn = parseInt(extra, 10); if (isFinite(wn) && wn > 0) args.push("--workers " + wn); }
+      if (mode === "daemon-stop" && extra && /^[a-z0-9-]{1,60}$/.test(extra)) args.push("--result " + VB.quote(p.work + "/signin-stop-" + extra + ".json"));
     } else {
       args.push(VB.quote(script)); args.push("--png " + VB.quote(pngPath)); args.push("--out " + VB.quote(p.out));
       args.push("--profile " + VB.quote(p.profile)); args.push("--status " + VB.quote(statusPath));
       args.push("--debug " + VB.quote(p.debug)); args.push("--work " + VB.quote(p.work)); args.push("--timeout 300000");
     }
 
+    if (signPaths) args.push("--cancel " + VB.quote(signPaths.cancel));
     var launchKey = (mode === "run" && customStatus) ? VB._statusKey(statusPath) : "run";
     // Every attempt gets its own launcher files. Rewriting the same file while Windows
     // is still opening the previous copy is one of the ways a launch disappears with
@@ -231,8 +320,18 @@ VB.agentStart = function (mode, pngPath, extra) {
     cmd.close();
     var cmdCheck = new File(cmdPath);
     if (!cmdCheck.exists || cmdCheck.length < 10) return "error: launcher not written: " + cmdPath;
+    if (signingIn) {
+      var signStatus = new File(statusPath);
+      signStatus.encoding = "UTF-8";
+      if (!signStatus.open("w")) return "error: cannot initialize sign-in status";
+      signStatus.write(VB.toJSON({ state: "signInStarting", time: now }));
+      signStatus.close();
+    }
     var started = VB._psLaunch(p, launchKey, VB._startHiddenCmd(cmdPath));
-    if (started !== "ok") return started;
+    if (started !== "ok") {
+      if (signingIn) (new File(statusPath)).remove();
+      return started;
+    }
     if (mode === "run") { try { $.sleep(300); } catch (eSleep) {} }
 
     VB.log("agentStart " + mode + (customStatus ? (" job=" + launchKey) : "") + " (node=" + node + ")");
@@ -337,8 +436,13 @@ VB.updatePaths = function () {
   return { script: p.agent + "/update.js", status: p.work + "/agent-update.json", backups: p.work + "/backups" };
 };
 
-VB.updateStatus = function () {
-  try { return VB.readTextFile(VB.updatePaths().status); } catch (e) { return ""; }
+VB.updateStatus = function (id) {
+  try {
+    var u = VB.updatePaths();
+    if (!id) return VB.readTextFile(VB._updateJob ? VB._updateJob.status : u.status);
+    if (!/^[a-z0-9-]{1,60}$/.test(id)) return "";
+    return VB.readTextFile(VB.agentPaths().work + "/agent-update-" + id + ".json");
+  } catch (e) { return ""; }
 };
 
 VB.updateBackups = function () {
@@ -355,7 +459,7 @@ VB.updateBackups = function () {
 };
 
 /* Explicit channel/target selection; never interpolate unchecked launcher arguments. */
-VB.startUpdate = function (action, channel, targetId) {
+VB.startUpdate = function (action, channel, targetId, id) {
   try {
     var a = String(action || "");
     if (a !== "check" && a !== "apply" && a !== "restore") return "error: unknown action";
@@ -366,16 +470,30 @@ VB.startUpdate = function (action, channel, targetId) {
     if (a === "restore" && !/^[A-Za-z0-9_.-]+$/.test(target)) return "error: invalid backup";
     var p = VB.agentPaths();
     var u = VB.updatePaths();
+    var now = new Date().getTime();
+    if (!id) id = "legacy-" + now;
+    if (!/^[a-z0-9-]{1,60}$/.test(id)) return "error: invalid update request";
     if (!(new File(u.script)).exists) return "error: update script not found: " + u.script;
     VB.ensureFolder(p.work);
+    var previous = VB._updateJob;
+    if (previous && now <= previous.startBefore) {
+      var state = null;
+      try { state = VB.fromJSON(VB.readTextFile(previous.status)); } catch (eStatus) { }
+      if (!state || /^(checking|downloading|installing)$/.test(state.state)) return "error: another update request is still active";
+    }
+    var status = p.work + "/agent-update-" + id + ".json";
+    if ((new File(status)).exists || (previous && previous.id === id)) return "error: update request was already used";
+    var startBefore = now + 30000;
     var node = VB.getNodeExe();
-    var cmdPath = p.work + "/agent-update.cmd";
+    VB._launchSeq = (VB._launchSeq || 0) + 1;
+    var cmdPath = p.work + "/agent-update-" + new Date().getTime() + "-" + VB._launchSeq + ".cmd";
     var updateArgs = [
       VB.quote(u.script),
       "--action " + a,
       "--work " + VB.quote(p.work),
       "--install " + VB.quote(String(VB.extensionPath).replace(/\\/g, "/")),
-      "--status " + VB.quote(u.status)
+      "--status " + VB.quote(status),
+      "--start-before " + startBefore
     ].join(" ");
     updateArgs += " --channel " + ch;
     if (a === "apply") updateArgs += " --target " + VB.quote(target);
@@ -390,6 +508,7 @@ VB.startUpdate = function (action, channel, targetId) {
     if (!cmdCheck.exists || cmdCheck.length < 10) return "error: launcher not written: " + cmdPath;
     var launched = VB._psLaunch(p, "update", VB._startHiddenCmd(cmdPath));
     if (launched !== "ok") return launched;
+    VB._updateJob = { id: id, status: status, startBefore: startBefore };
     VB.log("update " + a + " started");
     return "started";
   } catch (e) { VB.log("startUpdate error: " + e); return "error: " + e; }

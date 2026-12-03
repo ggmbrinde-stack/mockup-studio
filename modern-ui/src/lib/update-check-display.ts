@@ -19,6 +19,7 @@ export function updateRunStatus(result: any, text: (key: string, version?: strin
     case "installing": return text(result.restoring ? "updateRestoring" : "updateInstalling");
     case "done": return text("updateDone", result.version);
     case "restored": return text("updateRestored", result.version);
+    case "timeout": return text("updateTimeout");
     case "error": {
       let message = text("updateFailed") + " " + (result.message || "");
       if (result.rollbackError) message += " " + text("updateRollbackFailed") + " " + result.rollbackError;

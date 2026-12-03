@@ -21,7 +21,7 @@ function alive(pid) {
   const n = Number(pid);
   if (!Number.isSafeInteger(n) || n <= 0) return false;
   try { process.kill(n, 0); return true; }
-  catch (e) { return e && e.code === 'EPERM'; }
+  catch (e) { return !e || e.code !== 'ESRCH'; }
 }
 function processesAlive(info) { return !!info && (alive(info.pid) || alive(info.browserPid)); }
 function hasProcessIdentity(info) { return !!info && (Number.isSafeInteger(Number(info.pid)) && Number(info.pid) > 0); }
@@ -69,22 +69,54 @@ async function main() {
     return;
   }
   if (cmd === 'stop') {
+    function finish(ok, state) {
+      const result = JSON.stringify({ ok, state });
+      if (args.result) {
+        const tmp = args.result + '.tmp-' + process.pid;
+        fs.writeFileSync(tmp, result);
+        fs.renameSync(tmp, args.result);
+      }
+      console.log(result);
+      if (!ok) process.exitCode = 1;
+    }
     if (!info) {
       const bad = fs.existsSync(ip);
-      console.log(JSON.stringify({ ok: !bad, state: bad ? 'profile-unknown' : 'stopped' }));
-      if (bad) process.exitCode = 1;
+      finish(!bad, bad ? 'profile-unknown' : 'stopped');
       return;
     }
-    markStopping(ip, info);
-    if (info.port) { try { await reqJson('POST', info.port, '/stop', 2000); } catch (e) { } }
-    if (await waitForExit(info, 12000)) {
-      removeIfSame(ip, info);
-      console.log(JSON.stringify({ ok: true, state: 'stopped' }));
+    let owner = info;
+    if (!hasProcessIdentity(owner)) { finish(false, 'profile-unknown'); return; }
+    const deadline = Date.now() + 12000;
+    // The start reservation may still belong to ctl; wait for its daemon to publish IPC.
+    while (!owner.port && owner.state === 'starting' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 150));
+      const current = readInfo(ip);
+      if (current && current.profile === owner.profile && hasProcessIdentity(current)) owner = current;
+      if (!processesAlive(owner)) break;
+    }
+    if (owner.port && processesAlive(owner)) {
+      try {
+        const health = await reqJson('GET', owner.port, '/health', 1500);
+        if (health?.ok && health.pid === owner.pid && health.profile === owner.profile) {
+          if (args.result && Number(health.active) > 0) { finish(false, 'profile-busy'); return; }
+          markStopping(ip, owner);
+          await reqJson('POST', owner.port, '/stop', 2000);
+        }
+      } catch (e) { }
+    }
+    if (await waitForExit(owner, 12000)) {
+      if (args.result && owner.state === 'starting' && !owner.browserPid && fs.existsSync(ip)) {
+        finish(false, 'profile-unknown');
+        return;
+      }
+      removeIfSame(ip, owner);
+      const released = !fs.existsSync(ip);
+      finish(released, released ? 'stopped' : 'profile-busy');
     } else {
       // Preserve a pointer while the profile may still be owned. Never kill an unverified PID.
-      if (!readInfo(ip)) fs.writeFileSync(ip, JSON.stringify({ ...info, state: 'stopping', time: Date.now() }));
-      console.log(JSON.stringify({ ok: false, state: 'stop-timeout', pid: info.pid }));
-      process.exitCode = 1;
+      try { fs.writeFileSync(ip, JSON.stringify({ ...owner, state: 'stopping', time: Date.now() }), { flag: 'wx' }); }
+      catch (e) { if (e.code !== 'EEXIST') throw e; }
+      finish(false, 'stop-timeout');
     }
     return;
   }

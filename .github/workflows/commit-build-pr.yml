@@ -1,0 +1,42 @@
+name: Validate commit build
+
+on:
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: modern-ui/package-lock.json
+      - name: Test and build without release credentials
+        shell: pwsh
+        run: |
+          npm ci --prefix modern-ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/test-commit-publish.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/test-update-display.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/test-vectorization.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/test-daemon-cancel.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tools/test-updater.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix modern-ui run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix modern-ui run verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

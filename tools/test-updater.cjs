@@ -15,11 +15,25 @@ function write(dir, file, data) {
   fs.mkdirSync(path.dirname(full), { recursive: true });
   fs.writeFileSync(full, data);
 }
-function fixture(dir, version, sha = '') {
+function fixture(dir, version, sha = '', legacy = false) {
   write(dir, 'CSXS/manifest.xml', `<ExtensionManifest ExtensionBundleVersion="${version}"/>`);
   write(dir, 'dist/index.html', '<script src="./assets/panel.js"></script>');
   write(dir, 'dist/assets/panel.js', 'panel for ' + (sha || version));
-  for (const rel of ['index.html','host/core.jsx','host/place.jsx','js/bridge/host.js','agent/run.js']) write(dir, rel, rel);
+  for (const rel of updater.REQUIRED_FILES.filter(rel => rel !== 'dist/index.html')) write(dir, rel, rel);
+  if (legacy) {
+    for (const rel of ['agent/hidden-launcher.exe', 'agent/update-request-lock.ps1', 'host/magnific.jsx', 'host/reports.jsx']) {
+      fs.unlinkSync(path.join(dir, rel));
+    }
+  } else {
+    write(dir, 'host/agent.jsx', 'agent/hidden-launcher.exe');
+    write(dir, 'agent/update.js', 'update-applier.ps1 update-request-lock.ps1');
+    write(dir, 'dist/assets/panel.js', '"/host/magnific.jsx"; "/host/reports.jsx"; "/host/watch.jsx";');
+  }
+  const dependencies = { demo: '1.0.0' };
+  write(dir, 'agent/package.json', JSON.stringify({ dependencies }));
+  write(dir, 'agent/package-lock.json', JSON.stringify({ packages: {
+    '': { dependencies }, 'node_modules/demo': { version: '1.0.0', integrity: 'fixture' },
+  } }));
   if (sha) write(dir, 'build-info.json', JSON.stringify({ format: 1, commit: sha, date }));
 }
 function release(sha, digest) {
@@ -59,6 +73,9 @@ try {
   fs.unlinkSync(path.join(src, 'host/place.jsx'));
   assert.throws(() => updater.validateStaged(src, selected), /missing/);
   write(src, 'host/place.jsx', 'host/place.jsx');
+  fs.unlinkSync(path.join(src, 'agent/hidden-launcher.exe'));
+  assert.throws(() => updater.validateStaged(src, selected), /missing agent\/hidden-launcher\.exe/);
+  write(src, 'agent/hidden-launcher.exe', 'agent/hidden-launcher.exe');
   console.log('ok staged manifest, commit, date, assets and required files');
 
   const zip = path.join(base, 'fixture.zip');
@@ -69,6 +86,10 @@ try {
   fs.writeFileSync(catalog, JSON.stringify([release(shaA, digest), release(shaB, '0'.repeat(64))]));
   const cliDest = path.join(base, 'cli-installed'), cliWork = path.join(base, 'cli-work');
   fixture(cliDest, '3.0.6'); fs.mkdirSync(cliWork);
+  write(cliDest, 'agent/node_modules/.package-lock.json', JSON.stringify({ packages: {
+    'node_modules/demo': { version: '1.0.0', integrity: 'fixture' },
+  } }));
+  write(cliDest, 'agent/node_modules/demo/package.json', '{"version":"2.0.0"}');
   const cliStatus = path.join(cliWork, 'status.json');
   function cli(target, catalogFile = catalog, archive = zip, channel = 'commits') {
     return cp.spawnSync(process.execPath, [path.join(root, 'agent/update.js'), '--action','apply',
@@ -84,6 +105,12 @@ try {
   selectedRun = cli('commit:' + shaA, badCatalog);
   assert.notEqual(selectedRun.status, 0, 'incorrect published digest rejects archive');
   assert.equal(updater.installedIdentity(cliDest).version, '3.0.6');
+  selectedRun = cli('commit:' + shaA);
+  assert.notEqual(selectedRun.status, 0, 'incompatible retained dependencies are rejected');
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /dependency mismatch/);
+  assert.equal(updater.installedIdentity(cliDest).version, '3.0.6');
+  assert.equal(fs.existsSync(path.join(cliWork, 'backups')), false);
+  write(cliDest, 'agent/node_modules/demo/package.json', '{"version":"1.0.0"}');
   selectedRun = cli('commit:' + shaA);
   assert.equal(selectedRun.status, 0, selectedRun.stderr);
   assert.equal(updater.installedIdentity(cliDest).commit, shaA);
@@ -118,12 +145,57 @@ try {
     { encoding:'utf8', timeout:30000 });
   assert.equal(noBuildsRun.status, 0, noBuildsRun.stderr);
   assert.equal(JSON.parse(fs.readFileSync(cliStatus)).state, 'noBuilds');
+  const checkCatalog = path.join(base, 'check-stable.json');
+  const checkStatus = path.join(cliWork, 'request-check.json');
+  const stable = version => ({ ...JSON.parse(fs.readFileSync(stableCatalog))[0], tag_name: 'v' + version });
+  const check = () => cp.spawnSync(process.execPath, [path.join(root, 'agent/update.js'), '--action','check',
+    '--work',cliWork,'--install',cliDest,'--status',checkStatus,'--channel','stable','--catalog',checkCatalog],
+    { encoding:'utf8', timeout:30000, env: { ...process.env, LOCALAPPDATA: path.join(base, 'LocalData') } });
+  fs.writeFileSync(checkCatalog, JSON.stringify([stable('3.0.6'), stable('3.0.7')]));
+  assert.equal(check().status, 0);
+  let checked = JSON.parse(fs.readFileSync(checkStatus));
+  assert.equal(checked.state, 'uptodate');
+  assert.equal(checked.selectedId, '');
+  assert.deepEqual(checked.targets.map(t => t.version), ['3.0.6', '3.0.7']);
+  fs.writeFileSync(checkCatalog, JSON.stringify([stable('3.0.8'), stable('3.0.6'), stable('3.0.10')]));
+  const requestLock = path.join(cliWork, 'agent-update.lock');
+  fs.writeFileSync(requestLock, JSON.stringify({ pid: process.pid, status: cliStatus }));
+  const occupiedStatus = fs.readFileSync(cliStatus, 'utf8');
+  assert.equal(cli('stable:v3.0.7', stableCatalog, stableZip, 'stable').status, 1);
+  assert.equal(fs.readFileSync(cliStatus, 'utf8'), occupiedStatus);
+  assert.equal(check().status, 1);
+  assert.match(JSON.parse(fs.readFileSync(checkStatus)).message, /another update request/i);
+  assert(fs.existsSync(requestLock));
+  fs.writeFileSync(requestLock, JSON.stringify({ pid: 99999999, status: cliStatus }));
+  assert.equal(check().status, 0);
+  checked = JSON.parse(fs.readFileSync(checkStatus));
+  assert.equal(checked.selectedId, 'stable:v3.0.10');
+  assert.equal(checked.state, 'available');
+  assert(!fs.existsSync(requestLock), 'a dead owner is reclaimed when the installer lock is free');
+  const oldStable = path.join(base, 'older-stable');
+  const oldArchive = path.join(base, 'older-stable.zip');
+  fixture(oldStable, '3.0.6', '', true);
+  assert.equal(cp.spawnSync('tar', ['-a','-cf',oldArchive,'-C',oldStable,'.']).status, 0);
+  const oldRelease = stable('3.0.6');
+  oldRelease.assets[0].digest = 'sha256:' + crypto.createHash('sha256').update(fs.readFileSync(oldArchive)).digest('hex');
+  fs.writeFileSync(checkCatalog, JSON.stringify([oldRelease]));
+  selectedRun = cli('stable:v3.0.6', checkCatalog, oldArchive, 'stable');
+  assert.equal(selectedRun.status, 0, selectedRun.stderr);
+  assert.equal(updater.installedIdentity(cliDest).version, '3.0.6', 'an older stable without the new runtime can still be selected explicitly');
   console.log('ok exact older/newer commit and stable selection; digest rejected before live copy');
 
   const ps = path.join(root, 'agent/update-applier.ps1');
   const backup = path.join(base, 'backups', '3.0.6-one');
   const status = path.join(base, 'status.json');
   fs.mkdirSync(path.dirname(backup), { recursive: true });
+  fs.writeFileSync(requestLock, JSON.stringify({ pid: process.pid, status: cliStatus }));
+  const expiredOwner = shell(ps, [...args(src, dest, backup, status, '3.0.7', 'apply', shaA),
+    '-RequestLock', requestLock, '-RequestOwner', '99999999']);
+  assert.equal(expiredOwner.status, 1);
+  assert.match(JSON.parse(fs.readFileSync(status)).message, /no longer owns/);
+  assert.equal(updater.installedIdentity(dest).version, '3.0.6');
+  assert(!fs.existsSync(backup));
+  fs.unlinkSync(requestLock);
   let r = shell(ps, args(src, dest, backup, status, '3.0.7', 'apply', shaA));
   if (r.status !== 0) console.error('APPLIER:', r.stderr, r.stdout, fs.existsSync(status) ? fs.readFileSync(status, 'utf8') : 'no status');
   assert.equal(r.status, 0, r.stderr || r.stdout);
@@ -241,6 +313,11 @@ try {
     assert.match(outcome.report.message, /Another installer or update action/);
     assert.equal(outcome.report.liveTouched, false);
     assert.equal(fs.readFileSync(path.join(lockedPartial, 'held.txt'), 'utf8'), 'other action owns the lock');
+    fs.writeFileSync(requestLock, JSON.stringify({ pid: 99999999, status: cliStatus }));
+    assert.equal(check().status, 1, 'dead Node owner is not reclaimed while the installer lock is held');
+    assert.match(JSON.parse(fs.readFileSync(checkStatus)).message, /another update request/i);
+    assert.equal(JSON.parse(fs.readFileSync(requestLock)).pid, 99999999);
+    fs.unlinkSync(requestLock);
   } finally { hold.kill(); }
   console.log('ok concurrent update rejects locked attempt without touching live install');
 
@@ -250,7 +327,7 @@ try {
   fs.mkdirSync(unpacked);
   packed = cp.spawnSync('tar', ['-xf',archive,'-C',unpacked], { encoding:'utf8' });
   assert.equal(packed.status, 0, packed.stderr);
-  for (const rel of ['agent/update.js','agent/update-applier.ps1','host/agent.jsx','dist/index.html',
+  for (const rel of ['agent/update.js','agent/update-applier.ps1','agent/update-request-lock.ps1','agent/hidden-launcher.exe','host/agent.jsx','dist/index.html',
     ...fs.readdirSync(path.join(root, 'dist/assets')).filter(n => n.endsWith('.js')).map(n => 'dist/assets/' + n)]) {
     assert(fs.readFileSync(path.join(unpacked, rel)).equals(fs.readFileSync(path.join(root, rel))), 'packaged source parity: ' + rel);
   }

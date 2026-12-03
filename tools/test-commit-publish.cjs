@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { build } = require('./make-release-zip.cjs');
-const { validateTarget, decideExisting, publishTarget } = require('./publish-commit-builds.cjs');
+const { validateTarget, decideExisting, publishTarget, validateProvenance } = require('./publish-commit-builds.cjs');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ms-commit-publish-'));
 const sha = 'a'.repeat(40), version = '3.0.7', date = '2026-11-30T12:00:00.000Z';
 const asset = 'mockup-studio-build-' + sha + '.zip';
@@ -55,14 +55,53 @@ try {
   }
   console.log('ok conflicting digest, incomplete asset, wrong SHA and metadata fail without deleting assets');
 
-  const yaml = fs.readFileSync(path.join(__dirname, '../.github/workflows/commit-build.yml'), 'utf8');
-  const [buildJob, publishJob] = yaml.split(/^  publish:\s*$/m);
-  assert(buildJob && publishJob);
-  assert(!buildJob.includes('GH_TOKEN') && !buildJob.includes('contents: write'), 'build/test cannot receive release token');
-  assert(publishJob.includes('needs: build') && publishJob.includes('contents: write'));
-  assert(!publishJob.includes('if: always()'), 'failed build cannot trigger cleanup');
-  assert.match(yaml, /branches: \[develop\]/);
-  console.log('ok workflow separates read-only build from conditional release-write publish and cleanup');
+  const env = {
+    GITHUB_REPOSITORY:'ggmbrinde-stack/mockup-studio', UPSTREAM_REPOSITORY:'ggmbrinde-stack/mockup-studio',
+    UPSTREAM_BRANCH:'develop', UPSTREAM_EVENT:'push', UPSTREAM_SHA:sha, UPSTREAM_RUN_ID:'12345',
+  };
+  const provenance = {
+    schema:1, repository:env.GITHUB_REPOSITORY, branch:'develop', event:'push',
+    before:'b'.repeat(40), after:sha, runId:'12345',
+  };
+  assert.equal(validateProvenance(provenance, env), provenance);
+  for (const changed of [
+    { after:'c'.repeat(40) }, { before:'oops' }, { runId:'999' },
+    { branch:'main' }, { repository:'other/repo' }, { event:'pull_request' },
+  ]) assert.throws(() => validateProvenance({ ...provenance, ...changed }, env), /does not match/);
+  console.log('ok artifact provenance binds exact head SHA, run, branch and repository');
+
+  const buildYaml = fs.readFileSync(path.join(__dirname, '../.github/workflows/commit-build.yml'), 'utf8');
+  const prYaml = fs.readFileSync(path.join(__dirname, '../.github/workflows/commit-build-pr.yml'), 'utf8');
+  const publishYaml = fs.readFileSync(path.join(__dirname, '../.github/workflows/commit-build-publish.yml'), 'utf8');
+  for (const [name, yaml] of [['push build',buildYaml],['PR validation',prYaml]]) {
+    assert.match(yaml, /contents: read/, name + ' must be read only');
+    assert.doesNotMatch(yaml, /contents: write|GH_TOKEN|GITHUB_TOKEN|github\.token|^  publish:/m,
+      name + ' must not expose a release-write token to install, test or build scripts');
+    assert.match(yaml, /persist-credentials: false/);
+  }
+  assert.match(buildYaml, /branches: \[develop\]/);
+  assert.match(buildYaml, /push\.json/);
+  assert.match(prYaml, /pull_request:/);
+  assert.match(prYaml, /branches: \[main, develop\]/);
+  assert.match(prYaml, /node tools\/test-commit-publish\.cjs/);
+  assert.match(publishYaml, /workflow_run:/);
+  assert.match(publishYaml, /vars\.COMMIT_BUILD_PUBLISH_ENABLED == 'true'/,
+    'publisher must be disabled until manual protections are configured');
+  assert.match(publishYaml, /github\.event\.workflow_run\.conclusion == 'success'/);
+  assert.match(publishYaml, /github\.event\.workflow_run\.event == 'push'/);
+  assert.match(publishYaml, /github\.event\.workflow_run\.head_branch == 'develop'/);
+  assert.match(publishYaml, /head_repository\.id == github\.event\.repository\.id/);
+  assert.match(publishYaml, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(publishYaml, /ref: \$\{\{ github\.sha \}\}/, 'publisher must use the default branch commit');
+  assert.doesNotMatch(publishYaml, /ref: \$\{\{ github\.event\.workflow_run\.head_sha \}\}/);
+  assert.match(publishYaml, /run-id: \$\{\{ github\.event\.workflow_run\.id \}\}/);
+  assert.match(publishYaml, /contents: write/);
+  assert.match(publishYaml, /environment: commit-build-publish/);
+  assert.doesNotMatch(publishYaml, /npm (ci|install|run)|if: always\(\)/,
+    'publisher must not run dependency, test or build scripts or cleanup after failure');
+  assert.match(publishYaml, /node tools\/publish-commit-builds\.cjs/);
+  assert.match(publishYaml, /Retain newest 20 commit builds/);
+  console.log('ok untrusted build and PR scripts have read-only access; trusted workflow_run publishes only successful develop pushes');
 } finally {
   const target = path.resolve(base);
   if (target.startsWith(path.resolve(os.tmpdir()) + path.sep)) fs.rmSync(target, { recursive:true, force:true });

@@ -30,6 +30,7 @@ function run(label, input, overrides = {}) {
   return { ...result, out };
 }
 try {
+  if (!process.argv.includes('--bootstrap-only')) {
   let r = run('quit', '7\n');
   assert.equal(r.status, 0);
   assert(!fs.existsSync(dest), 'quit makes no installation');
@@ -69,6 +70,7 @@ try {
   assert.equal(r.status, 0, 'remove');
   assert(!fs.existsSync(dest), 'extension removed');
   assert.equal(fs.readFileSync(path.join(data, 'keep.txt'), 'utf8'), 'user-data');
+  }
   }
   // Exercise the real bootstrap logic with replaceable HTTP functions in a disposable
   // copy of the script. No network, global Node install, or live CEP folder is touched.
@@ -111,7 +113,9 @@ try {
     assert(!fs.existsSync(dest), scenario + ' must leave CEP untouched');
     assert.equal(fs.readFileSync(path.join(data, 'keep.txt'), 'utf8'), 'user-data');
   }
-  console.log('Disposable CMD and Node failure checks passed. Test root: ' + base);
+  const label = process.argv.includes('--bootstrap-only') ? 'Node bootstrap failure checks' : 'CMD and Node failure checks';
+  console.log('Disposable ' + label + ' passed. Test root: ' + base);
+  if (!path.resolve(base).startsWith(path.resolve(root) + path.sep)) throw Error('Unsafe fixture path');
   fs.rmSync(base, { recursive: true, force: true });
 } catch (e) {
   console.error(e);

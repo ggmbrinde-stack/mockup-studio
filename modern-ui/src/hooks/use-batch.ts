@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useCallback } from "react";
 import { useCore } from "../context/core-context";
 import { useHost } from "../hooks/use-host";
+import { recordBugReport } from "../lib/bug-report";
 
 export function useBatch() {
   const { actions } = useCore();
@@ -71,6 +72,7 @@ export function useBatch() {
        commits batch: null. The flag keeps one completion, one history row, one event. */
     b.finished = true;
     const success = !b.cancelled && b.ok === b.total && b.failed === 0 && b.skipped === 0;
+    if (!success && !b.cancelled) recordBugReport(b.reportStage || "agent", b.reportCode || "failed", live.current.settings, Date.now() - (b.startedAt || Date.now()));
     const statusKey = b.cancelled ? "statusBatchCancelled" : success ? "statusBatchDone" : "statusBatchPartial";
     const msg = batchLabel(statusKey, { ok: b.ok, n: b.total });
     actions.setStatus(msg);
@@ -110,6 +112,8 @@ export function useBatch() {
   const batchFailJob = useCallback((j: any, reason: string, token: number) => {
     const b = live.current.batch;
     if (!b || !j || j.done) return;
+    b.reportStage = j.phase === "place" ? "placement" : j.phase === "pending" ? "export" : "agent";
+    b.reportCode = reason === "no status" ? "no_status" : reason === "no SVG" ? "no_svg" : reason === "login required" ? "login_required" : /^stuck:/.test(reason) ? "timeout" : "failed";
     j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
     actions.addHistory("batchFailed", "#" + (j.index + 1), false, reason || "error");
     actions.log("Batch item " + (j.index + 1) + " failed: " + (reason || ""));
@@ -120,6 +124,7 @@ export function useBatch() {
   const batchSkipJob = useCallback((j: any, reason: string, token: number) => {
     const b = live.current.batch;
     if (!b || !j || j.done) return;
+    b.reportStage = "bounds"; b.reportCode = reason === "emptyBounds" ? "empty_bounds" : "skipped";
     j.done = true; j.phase = "skipped"; b.skipped++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
     actions.addHistory("batchSkipped", "#" + (j.index + 1), false, reason || "");
     if (!b.cancelled) { updateBatchStatus(); scheduleBatch(token); batchMaybeFinish(); }
@@ -332,6 +337,7 @@ export function useBatch() {
         j.done = true; j.phase = "done"; b.ok++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
         actions.addHistory("batchPlaced", "#" + (j.index + 1), true, (r.embedded ? "" : "(linked) ") + actions.fmtElapsed(totalMs));
       } else {
+        b.reportStage = "placement"; b.reportCode = r.error === "docChanged" ? "doc_changed" : "failed";
         j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
         actions.addHistory("batchFailed", "#" + (j.index + 1), false, (r.error || "place failed") + " · " + actions.fmtElapsed(totalMs));
       }
@@ -386,6 +392,7 @@ export function useBatch() {
       if (token !== live.current.runToken) return;
       const r = parseResult(result);
       if (!r.ok) {
+        recordBugReport("export", "failed", live.current.settings, 0);
         actions.setState({ busy: false });
         actions.updateButtons();
         actions.setStatus(actions.t("statusExportFailed") + " " + friendlyError(String(r.error || "")));
@@ -405,7 +412,7 @@ export function useBatch() {
         jobs.push({ index: i, phase: "pending", done: false, union: union, pngPath: pngPath, statusPath: "", stageLabel: "", startedAt: 0, exportMs: 0, agentStartedAt: 0, lastStatusAt: 0, busyRetries: 0, _startRetries: 0, docFullName: "", docName: "", jobId: "" });
       }
       const batch = {
-        total: count, next: 0, ok: 0, failed: 0, skipped: 0, doneCount: 0, active: 0, cancelled: false,
+        total: count, next: 0, ok: 0, failed: 0, skipped: 0, doneCount: 0, active: 0, cancelled: false, startedAt: Date.now(),
         docFullName: r.docFullName || "", docName: r.docName || "", jobId: r.jobId || String(Date.now()), jobs: jobs,
       };
       actions.setState({ waiting: true, runStartedAt: Date.now(), batch });

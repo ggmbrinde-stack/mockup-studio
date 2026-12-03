@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useCallback } from "react";
 import { useCore } from "../context/core-context";
 import { hostBridge, setHostOk, getCS, useHost } from "../hooks/use-host";
 import { isFreshUpdateCheck, updateCheckDisplay, updateRunStatus } from "../lib/update-check-display";
+import { recordBugReport } from "../lib/bug-report";
+import { startSignIn } from "../lib/sign-in-handover";
 
 /* The host scripts are loaded once per panel, whatever React does with its effects. */
 let booted = false;
@@ -14,11 +16,20 @@ export function useVectorizer() {
   const live = useMemo(() => ({ get current() { return actions.live; } }), [actions]);
   const daemonPollTimerRef = useRef<any>(null);
   const updatePollTimerRef = useRef<any>(null);
+  const updateTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const updateRequestRef = useRef("");
   const updateConfirmArmedRef = useRef(false);
   const updateConfirmTimerRef = useRef<any>(null);
   const armedTargetRef = useRef("");
   const restoreConfirmRef = useRef("");
   const checkStartedAtRef = useRef(0);
+  const signRequest = useRef<ReturnType<typeof startSignIn> | null>(null);
+  useEffect(() => () => signRequest.current?.cancel(), []);
+  useEffect(() => () => {
+    clearTimeout(updatePollTimerRef.current);
+    clearTimeout(updateTimeoutRef.current);
+    updateRequestRef.current = "";
+  }, []);
 
   const setSvgHistory = useCallback((files: any[]) => {
     actions.setState({ _svgFiles: files || [] });
@@ -52,9 +63,16 @@ export function useVectorizer() {
   const signIn = useCallback(() => {
     if (live.current.busy || live.current.waiting || live.current.login) return;
     if (!hostBridge.hostOk) { actions.showError(actions.t("errorHost")); return; }
-    actions.setState({ _errorText: "" });
-    evalJsx("VB.agentStart('login', '')", (started: any) => {
-      if (String(started) !== "started") { actions.setStatus(actions.t("statusAgentError") + " " + String(started)); return; }
+    actions.setState({ _errorText: "", login: true, loginKind: "handover" });
+    signRequest.current = startSignIn(evalJsx, "login", () => {
+      actions.setStatusKey("statusClosingWarmChrome");
+    }, (started) => {
+      if (started !== "started") {
+        signRequest.current = null;
+        actions.setState({ login: false, loginKind: "" });
+        actions.setStatus(actions.t("statusAgentError") + " " + (started === "timeout" ? actions.t("errorWarmChromeHandover") : started));
+        return;
+      }
       actions.setState({ login: true, loginKind: "login", waitStartedAt: Date.now(), lastStatusAt: 0 });
       actions.setStatus(actions.t("statusSignInOpen"));
       actions.setDetail(actions.t("statusSignInHint"));
@@ -62,7 +80,11 @@ export function useVectorizer() {
   }, [live, actions, evalJsx]);
 
   const cancel = useCallback(() => {
+    const ownedSignIn = !!signRequest.current;
+    signRequest.current?.cancel();
+    signRequest.current = null;
     const wasRunning = live.current.waiting || live.current.login || live.current.busy;
+    const wasVectorizing = !!(live.current.waiting || live.current.busy || live.current.batch);
     const elapsed = actions.runElapsedMs();
     const b = live.current.batch;
     actions.setState({ runToken: (live.current.runToken || 0) + 1 });
@@ -81,22 +103,32 @@ export function useVectorizer() {
       actions.setStatus(actions.t("statusCancelled"));
       actions.setDetail(elapsed ? ("⏱ " + actions.fmtElapsed(elapsed) + " · " + actions.t("statusCancelled")) : actions.t("statusCancelled"));
     }
-    if (wasRunning) {
-      evalJsx("VB.agentStopAll ? VB.agentStopAll() : VB.agentStop()");
+    if (wasRunning && !ownedSignIn) {
+      evalJsx("VB.agentStopAll ? VB.agentStopAll() : VB.agentStop()", (out: string) => {
+        if (!wasVectorizing) return;
+        const failed = String(out || "").indexOf("ok") !== 0;
+        evalJsx("VB.daemonStatus()", (daemon: string) => {
+          const ds = parseResult(daemon);
+          recordBugReport("cancellation", "cancelled", live.current.settings, elapsed,
+            failed ? "failed" : ds?.state === "stopped" ? "stopped" : "unknown");
+        });
+      });
       setTimeout(() => { if (hostBridge.hostOk) evalJsx("VB.agentStatus()"); }, 1200);
     }
-  }, [live, actions, evalJsx]);
+  }, [live, actions, evalJsx, parseResult]);
 
   const handleLoginState = useCallback((s: any) => {
     if (s.state === "loginOpen" || s.state === "loginWindow") {
       actions.setStatus(actions.t("statusSignInOpen"));
     } else if (s.state === "loginClosed") {
+      signRequest.current = null;
       actions.setState({ login: false, loginKind: "" });
       actions.setStatus(actions.t("statusSignInClosed"));
       actions.setDetail("");
       actions.addHistory("signedIn", "", true, "");
     } else if (s.state === "error") {
-      actions.setState({ login: false });
+      signRequest.current = null;
+      actions.setState({ login: false, loginKind: "" });
       actions.setStatus(actions.t("statusAgentError") + " " + (s.message || ""));
     }
   }, [actions]);
@@ -105,6 +137,7 @@ export function useVectorizer() {
     const u = live.current.union;
     if (live.current.batch) return;
     if (!u) {
+      recordBugReport("bounds", "empty_bounds", live.current.settings, actions.runElapsedMs());
       actions.setStatus(actions.t("statusAgentError") + " " + actions.t("errorEmptyBounds"));
       const e0 = actions.runElapsedMs();
       actions.setState({ runStartedAt: 0 });
@@ -131,6 +164,7 @@ export function useVectorizer() {
         refreshSvgHistory();
         actions.log("Placed: " + svgPath + (r.embedded ? "" : " (linked)") + " — " + timing);
       } else {
+        recordBugReport("placement", r.error === "docChanged" ? "doc_changed" : "failed", live.current.settings, totalMs);
         actions.setStatus(actions.t("statusPlaceFailed") + " " + friendlyError(String(r.error || "")));
         actions.setDetail((r.error === "docChanged" ? actions.t("switchDoc") + " " + docName + " · " : "") + timing);
         actions.addHistory("placeFailed", fileName, false, (r.error || "") + " · " + timing);
@@ -157,6 +191,7 @@ export function useVectorizer() {
         actions.setState({ runStartedAt: 0 });
         break;
       case "error": {
+        recordBugReport("agent", "failed", live.current.settings, actions.runElapsedMs());
         actions.setState({ waiting: false, shortcutStatusPath: "" });
         const elapsed = actions.runElapsedMs();
         actions.setState({ runStartedAt: 0 });
@@ -169,6 +204,7 @@ export function useVectorizer() {
       }
       case "done":
         actions.setState({ waiting: false, shortcutStatusPath: "" });
+        if (!s.svgPath) recordBugReport("agent", "no_svg", live.current.settings, actions.runElapsedMs());
         if (s.svgPath) { if (s.elapsedMs) actions.setRunTimerDetail("agent " + actions.fmtElapsed(Number(s.elapsedMs))); placeSvg(s.svgPath); }
         else { const e2 = actions.runElapsedMs(); actions.setState({ runStartedAt: 0 }); actions.setStatus(actions.t("statusAgentError") + " (no SVG)"); actions.setDetail(e2 ? "⏱ " + actions.fmtElapsed(e2) : ""); }
         break;
@@ -178,18 +214,27 @@ export function useVectorizer() {
   const pollOnce = useCallback(() => {
     if (!hostBridge.hostOk) return;
     if (live.current.batch) return;
+    if (live.current.loginKind === "handover") return;
     if (!live.current.waiting && !live.current.login) return;
     const spArg = live.current.shortcutStatusPath ? ("(" + JSON.stringify(live.current.shortcutStatusPath) + ")") : "()";
-    evalJsx(`VB.agentStatus${spArg}`, (text: string) => {
+    const runToken = live.current.runToken;
+    evalJsx(signRequest.current?.statusScript || `VB.agentStatus${spArg}`, (text: string) => {
+      if (live.current.runToken !== runToken || live.current.loginKind === "handover") return;
       let s: any = {};
       try { s = JSON.parse(String(text || "{}")); } catch { return; }
-      if (!s || !s.state) {
+      if (!s || !s.state || (live.current.login && s.state === "signInStarting")) {
         if (live.current.lastStatusAt === 0 && live.current.waitStartedAt && Date.now() - live.current.waitStartedAt > 60000) {
           const wasLogin = live.current.login;
-          actions.setState({ waiting: false, login: false, waitStartedAt: 0, shortcutStatusPath: "" });
+          if (wasLogin) {
+            signRequest.current?.cancel();
+            signRequest.current = null;
+          }
+          actions.setState({ waiting: false, login: false, loginKind: "", waitStartedAt: 0, shortcutStatusPath: "" });
           actions.setStatus(actions.t("statusAgentError") + " " + actions.t("errorAgentStart"));
-          if (wasLogin) actions.addHistory("signedIn", "", true, "window closed");
-          else actions.addHistory("vectorizeFailed", "", false, "no status");
+          if (!wasLogin) {
+            actions.addHistory("vectorizeFailed", "", false, "no status");
+            recordBugReport("launch", "no_status", live.current.settings, actions.runElapsedMs());
+          }
         }
         return;
       }
@@ -200,6 +245,7 @@ export function useVectorizer() {
         actions.setState({ waiting: false, waitStartedAt: 0, shortcutStatusPath: "" });
         actions.setStatus(actions.t("statusAgentError") + " " + actions.t("errorAgentStart"));
         actions.addHistory("vectorizeFailed", "", false, "stuck: " + s.state);
+        recordBugReport("launch", "timeout", live.current.settings, actions.runElapsedMs());
         return;
       }
       if (live.current.login) handleLoginState(s);
@@ -225,6 +271,7 @@ export function useVectorizer() {
           actions.log("Warm Chrome stopped.");
           if (onStopped) onStopped();
         } else if (Date.now() >= deadline) {
+          recordBugReport("daemon_stop", "timeout", live.current.settings, 15000, "failed");
           actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "error" } }));
           actions.log("Warm Chrome stop could not be confirmed. Its profile remains guarded.");
         } else setTimeout(poll, 500);
@@ -245,6 +292,7 @@ export function useVectorizer() {
       function startDaemon() {
         evalJsx(`VB.agentStart('daemon-start', '', ${JSON.stringify(String(want))})`, (started: any) => {
           if (String(started) !== "started") {
+            recordBugReport("daemon_start", "failed", live.current.settings, 0);
             actions.log("Warm daemon start failed: " + started);
             actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "error" } }));
           } else {
@@ -259,7 +307,7 @@ export function useVectorizer() {
         actions.log("Restarting warm Chrome for workers " + cur + " -> " + want);
         evalJsx("VB.agentStart('daemon-stop','')", (r: any) => {
           if (String(r) === "started") waitForWarmStop(startDaemon);
-          else actions.log("Warm Chrome stop failed: " + r);
+          else { recordBugReport("daemon_stop", "stop_failed", live.current.settings, 0, "failed"); actions.log("Warm Chrome stop failed: " + r); }
         });
       } else startDaemon();
     });
@@ -271,6 +319,7 @@ export function useVectorizer() {
     evalJsx("VB.agentStart('daemon-stop', '')", (r: any) => {
       if (String(r) === "started") waitForWarmStop();
       else {
+        recordBugReport("daemon_stop", "stop_failed", live.current.settings, 0, "failed");
         actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "error" } }));
         actions.log("Warm Chrome stop failed: " + r);
       }
@@ -323,15 +372,15 @@ export function useVectorizer() {
       updateArmed: st === "available" && check?.available ? u && live.current.updateArmed : false,
       update: {
         ...u,
-        channel: r.channel === "commits" ? "commits" : u.channel,
+        channel: r.channel === "commits" || r.channel === "stable" ? r.channel : u.channel,
         targets: check || empty ? targets : u.targets,
-        selectedId: check || empty ? (targets.find((t: any) => t.id === r.selectedId)?.id || targets[0]?.id || "") : u.selectedId,
+        selectedId: check || empty ? (targets.find((t: any) => t.id === r.selectedId)?.id || "") : u.selectedId,
         backups: check || empty ? backups : u.backups,
         selectedBackup: check || empty ? (backups.find((b: any) => b.valid)?.id || "") : u.selectedBackup,
         installedCommit: check || empty ? String(r.installed?.commit || "") : u.installedCommit,
         hasBackups: check || empty ? backups.some((b: any) => b.valid) : u.hasBackups,
         available: check ? check.available : false,
-        checking,
+        checking: st === "checking",
         downloading: st === "downloading" || st === "installing",
         staged,
         remoteVersion: check ? check.remoteVersion : r.latest || r.version || (staged ? u.remoteVersion : "") || "",
@@ -345,47 +394,54 @@ export function useVectorizer() {
     if (st !== "available" || !check?.available) disarmUpdate();
   }, [live, actions, updateText]);
 
-  const refreshUpdateInfo = useCallback(() => {
-    if (!hostBridge.hostOk) return;
-    evalJsx("VB.updateStatus()", (txt: string) => {
-      const r = parseResult(txt);
-      if (r && r.state) renderUpdate(r);
-    });
-  }, [actions, evalJsx, parseResult, renderUpdate]);
+  const finishUpdate = useCallback((result: any) => {
+    updateRequestRef.current = "";
+    clearTimeout(updatePollTimerRef.current);
+    clearTimeout(updateTimeoutRef.current);
+    renderUpdate(result);
+  }, [renderUpdate]);
 
-  const pollUpdate = useCallback((attempt: number) => {
-    if (attempt > 180) return;
-    if (updatePollTimerRef.current) try { clearTimeout(updatePollTimerRef.current); } catch { }
+  const pollUpdate = useCallback((id: string) => {
     updatePollTimerRef.current = setTimeout(() => {
-      evalJsx("VB.updateStatus()", (txt: string) => {
+      if (updateRequestRef.current !== id) return;
+      evalJsx(`VB.updateStatus(${JSON.stringify(id)})`, (txt: string) => {
+        if (updateRequestRef.current !== id) return;
         const r = parseResult(txt);
-        if (r && r.state) {
-          renderUpdate(r);
-          if (r.state === "checking" || r.state === "downloading" || r.state === "installing") { pollUpdate(attempt + 1); return; }
+        if (r?.state && !["checking", "downloading", "installing"].includes(r.state)) {
+          finishUpdate(r);
+          return;
         }
-        refreshUpdateInfo();
+        if (r?.state) renderUpdate(r);
+        pollUpdate(id);
       });
     }, 1000);
-  }, [evalJsx, parseResult, renderUpdate, refreshUpdateInfo]);
+  }, [evalJsx, parseResult, renderUpdate, finishUpdate]);
 
   const startUpdate = useCallback((action: string, channel = "stable", targetId = "") => {
     if (!hostBridge.hostOk) { actions.showError(actions.t("errorHost")); return; }
+    if (updateRequestRef.current || live.current.update.needsRestart) return;
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    updateRequestRef.current = id;
     if (action === "check") checkStartedAtRef.current = Date.now();
-    evalJsx(`VB.startUpdate(${JSON.stringify(action)}, ${JSON.stringify(channel)}, ${JSON.stringify(targetId)})`, (res: any) => {
+    renderUpdate(action === "check"
+      ? { state: "checking", current: actions.extensionVersion(), time: checkStartedAtRef.current, channel }
+      : { state: "installing", restoring: action === "restore" });
+    updateTimeoutRef.current = setTimeout(() => {
+      if (updateRequestRef.current === id) finishUpdate({ state: "timeout" });
+    }, 180000);
+    pollUpdate(id);
+    evalJsx(`VB.startUpdate(${JSON.stringify(action)}, ${JSON.stringify(channel)}, ${JSON.stringify(targetId)}, ${JSON.stringify(id)})`, (res: any) => {
+      if (updateRequestRef.current !== id) return;
       const out = String(res || "");
       if (out !== "started") {
         if (action === "check") checkStartedAtRef.current = 0;
-        renderUpdate({ state: "error", message: out.replace(/^error:\s*/, "") }); return;
+        finishUpdate({ state: "error", message: out.replace(/^error:\s*/, "") });
       }
-      renderUpdate(action === "check"
-        ? { state: "checking", current: actions.extensionVersion(), time: checkStartedAtRef.current }
-        : { state: "installing", restoring: action === "restore" });
-      pollUpdate(0);
     });
-  }, [actions, evalJsx, renderUpdate, pollUpdate]);
+  }, [actions, live, evalJsx, renderUpdate, pollUpdate, finishUpdate]);
 
   const armOrApplyUpdate = useCallback((channel: string, targetId: string) => {
-    if (!targetId) return;
+    if (!targetId || updateRequestRef.current || live.current.update.needsRestart) return;
     if (updateConfirmArmedRef.current && armedTargetRef.current === targetId) {
       disarmUpdate();
       startUpdate("apply", channel, targetId);
@@ -397,17 +453,17 @@ export function useVectorizer() {
     updateConfirmTimerRef.current = setTimeout(() => {
       disarmUpdate();
     }, 8000);
-  }, [actions, startUpdate, disarmUpdate]);
+  }, [actions, live, startUpdate, disarmUpdate]);
 
   const armOrRestoreUpdate = useCallback((channel: string, backupId: string) => {
-    if (!backupId) return;
+    if (!backupId || updateRequestRef.current || live.current.update.needsRestart) return;
     if (restoreConfirmRef.current === backupId) {
       disarmUpdate(); startUpdate("restore", channel, backupId); return;
     }
     restoreConfirmRef.current = backupId;
     actions.setState({ updateRestoreArmed: true });
     updateConfirmTimerRef.current = setTimeout(disarmUpdate, 8000);
-  }, [actions, disarmUpdate, startUpdate]);
+  }, [actions, live, disarmUpdate, startUpdate]);
 
   const autoCheckUpdates = useCallback(() => {
     if (!hostBridge.hostOk) return;
@@ -439,7 +495,6 @@ export function useVectorizer() {
       });
       refreshDaemonStatus();
       refreshSvgHistory();
-      refreshUpdateInfo();
       setTimeout(() => { try { autoCheckUpdates(); } catch { } }, 1500);
       if (live.current.settings.warmDaemon) ensureDaemonRunning();
       evalJsx("VB.selfTest()", (selfTest: string) => {
@@ -448,7 +503,7 @@ export function useVectorizer() {
         if (!st.ok || !st.parsed) actions.showError(actions.t("errorJson") + " (" + selfTest + ")");
       });
     });
-  }, [live, actions, evalJsx, parseResult, refreshDaemonStatus, refreshSvgHistory, refreshUpdateInfo, autoCheckUpdates, ensureDaemonRunning]);
+  }, [live, actions, evalJsx, parseResult, refreshDaemonStatus, refreshSvgHistory, autoCheckUpdates, ensureDaemonRunning]);
 
   useEffect(() => {
     init();
@@ -468,7 +523,6 @@ export function useVectorizer() {
       actions.events.off("poll:tick", onPoll);
       actions.events.off("batch:finished", onBatchFinished);
       if (daemonPollTimerRef.current) try { clearTimeout(daemonPollTimerRef.current); } catch { }
-      if (updatePollTimerRef.current) try { clearTimeout(updatePollTimerRef.current); } catch { }
       disarmUpdate();
     };
   }, [init, pollOnce, refreshSvgHistory, refreshDaemonStatus, actions.events, live.current.settings.warmDaemon, disarmUpdate]);

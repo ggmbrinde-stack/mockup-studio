@@ -19,8 +19,10 @@ function main() {
   const args = parseArgs(process.argv);
   const profile = args.profile;
   const statusPath = args.status;
+  const cancelled = () => args.cancel && fs.existsSync(args.cancel);
 
   if (!profile || !statusPath) throw new Error('missing --profile or --status');
+  if (cancelled()) { writeStatus(statusPath, { state: 'cancelled' }); return; }
 
   const executablePath = findBrowser();
   if (!executablePath) throw new Error('Chrome or Edge was not found');
@@ -38,15 +40,18 @@ function main() {
   });
 
   let settled = false;
+  let cancelTimer;
   function done(state) {
     if (settled) return;
     settled = true;
-    writeStatus(statusPath, { state: state, browserPid: child.pid });
+    clearInterval(cancelTimer);
+    writeStatus(statusPath, { state: cancelled() ? 'cancelled' : state, browserPid: child.pid });
     process.exit(0);
   }
 
   child.on('error', (e) => {
     if (settled) return;
+    if (cancelled() && !child.pid) { done('cancelled'); return; }
     settled = true;
     fail(statusPath, 'Could not start Chrome: ' + e.message);
     process.exit(1);
@@ -58,6 +63,11 @@ function main() {
   // The window has no automation channel, so its pid is what the panel uses to
   // close it on Cancel. Keep this process alive only to notice the window exit.
   writeStatus(statusPath, { state: 'loginOpen', browserPid: child.pid });
+  if (args.cancel) {
+    cancelTimer = setInterval(() => {
+      if (cancelled() && child.kill()) clearInterval(cancelTimer);
+    }, 200);
+  }
   setTimeout(() => done('loginClosed'), SIGN_IN_LIMIT_MS);
 }
 

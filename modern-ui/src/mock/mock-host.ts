@@ -88,18 +88,19 @@ function answer(script: string): string {
       work: BRIDGE_FOLDER + "/agent-work",
     });
   }
-  if (s.indexOf("VB.updateStatus()") >= 0) return JSON.stringify(updateStatus());
+  if (s.indexOf("VB.updateStatus(") >= 0) return JSON.stringify(updateStatus());
   if (s.indexOf("VB.updateBackups()") >= 0) return '{"ok":true,"backups":[]}';
   if (s.indexOf("VB.startUpdate(") >= 0) {
     updatePhase = "checking";
     setTimeout(() => { updatePhase = "uptodate"; }, 1200);
     return "started";
   }
-  if (s.indexOf("VB.agentStart(") >= 0) {
-    if (s.indexOf("'login'") >= 0) { loginStartedAt = now(); loggedIn = false; }
+  if (s.indexOf("VB.agentStart(") >= 0 || s.indexOf("VB.signInHandover(") >= 0) {
+    if (s.indexOf("'cancel'") >= 0) return "cancelled";
+    if (s.indexOf("'login'") >= 0 || s.indexOf("'autologin'") >= 0) { loginStartedAt = now(); loggedIn = false; }
     return "started";
   }
-  if (s.indexOf("VB.agentStatus") >= 0) {
+  if (s.indexOf("VB.agentStatus") >= 0 || s.indexOf("VB.signInStatus") >= 0) {
     if (loginStartedAt) {
       if (!loggedIn && now() - loginStartedAt > 2200) {
         loggedIn = true;

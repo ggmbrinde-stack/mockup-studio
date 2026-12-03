@@ -103,6 +103,8 @@ async function main() {
   const profile = args.profile;
   const statusPath = args.status;
   if (!profile || !statusPath) throw new Error('missing --profile or --status');
+  const cancelled = () => args.cancel && fs.existsSync(args.cancel);
+  if (cancelled()) { writeStatus(statusPath, { state: 'cancelled' }); return; }
 
   const configPath = args.config || path.join(__dirname, '..', 'js', 'admin-config.js');
   const cfg = readConfig(configPath);
@@ -111,6 +113,7 @@ async function main() {
   if (!executablePath) throw new Error('Chrome or Edge was not found');
 
   const creds = await loadCredentials(cfg);
+  if (cancelled()) { writeStatus(statusPath, { state: 'cancelled' }); return; }
   if (!creds) {
     // Nothing to sign in with: this is the normal case for a self-service install.
     writeStatus(statusPath, { state: 'loginRequired', message: 'no studio account configured' });
@@ -135,14 +138,21 @@ async function main() {
     defaultViewport: { width: 1280, height: 860 }
   });
 
+  let terminal;
+  let closing;
+  const closeBrowser = () => closing || (closing = browser.close());
+  const cancelTimer = args.cancel && setInterval(() => {
+    if (cancelled()) closeBrowser().catch(() => {});
+  }, 200);
   try {
+    if (cancelled()) return;
     const page = await browser.newPage();
     await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT_MS });
     await new Promise((r) => setTimeout(r, 1500));
 
     const href = await loginHref(page);
     if (!href) {
-      writeStatus(statusPath, { state: 'done', alreadySignedIn: true });
+      terminal = { state: 'done', alreadySignedIn: true };
       return;
     }
 
@@ -169,10 +179,15 @@ async function main() {
       signedIn = false;
     }
 
-    if (signedIn) writeStatus(statusPath, { state: 'done' });
-    else writeStatus(statusPath, { state: 'loginRequired', message: 'the sign-in form did not accept the configured account' });
+    if (signedIn) terminal = { state: 'done' };
+    else terminal = { state: 'loginRequired', message: 'the sign-in form did not accept the configured account' };
+  } catch (e) {
+    if (!cancelled()) throw e;
   } finally {
-    try { await browser.close(); } catch (e) { }
+    clearInterval(cancelTimer);
+    await closeBrowser();
+    if (cancelled()) writeStatus(statusPath, { state: 'cancelled' });
+    else if (terminal) writeStatus(statusPath, terminal);
   }
 }
 

@@ -3,10 +3,11 @@
 // which this sandbox denies; the shipped install.ps1 is never modified.
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const cp = require('child_process');
 const assert = require('assert');
 const root = path.resolve(__dirname, '..');
-const base = fs.mkdtempSync('C:\\workspace\\ms-maint-');
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ms-maint-'));
 const app = path.join(base, 'App Data');
 const local = path.join(base, 'Local Data');
 const home = path.join(base, 'User Profile');
@@ -16,18 +17,33 @@ const dest = path.join(app, 'Adobe', 'CEP', 'extensions', 'com.bestofgifts.vecto
 const work = path.join(home, 'Documents', 'VectorizerBridge');
 const backups = path.join(work, 'backups', 'installer');
 for (const dir of [app, local, home, temp, src, work, dest]) fs.mkdirSync(dir, { recursive: true });
+// Repair always installs dependencies with -Clean. Supply a local npm fixture so this
+// maintenance test exercises the swap without depending on the public registry.
+const nodeDir = path.join(base, 'Fixture Node');
+const fixtureModules = path.join(dest, 'agent', 'node_modules');
+fs.mkdirSync(nodeDir);
+fs.copyFileSync(process.execPath, path.join(nodeDir, 'node.exe'));
+fs.writeFileSync(path.join(nodeDir, 'npm.cmd'), '@echo off\r\n"%~dp0node.exe" "%~dp0npm-fixture.cjs" %*\r\n');
+fs.writeFileSync(path.join(nodeDir, 'npm-fixture.cjs'), `
+const fs = require('fs');
+const path = require('path');
+if (process.argv[2] === '--version') { console.log('11.0.0'); process.exit(0); }
+if (process.argv[2] !== 'install') process.exit(2);
+fs.cpSync(process.env.MS_TEST_MODULES, path.join(process.cwd(), 'node_modules'), { recursive: true });
+`);
 const env = { ...process.env, APPDATA: app, LOCALAPPDATA: local, USERPROFILE: home, TEMP: temp, TMP: temp,
-  VB_NO_UI: '1', npm_config_cache: 'C:\\Users\\user\\scoop\\persist\\nodejs-lts\\cache', npm_config_offline: 'true' };
+  VB_NO_UI: '1', Path: nodeDir + path.delimiter + process.env.Path, MS_TEST_MODULES: fixtureModules };
 const ps = process.env.SystemRoot + '\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-const helper = path.join(root, 'tools', 'installer-maintenance.ps1');
+const helper = path.join(src, 'installer-maintenance.ps1');
 const runtime = ['CSXS', 'dist', 'css', 'host', 'js', 'modules', 'agent'];
 for (const dir of runtime) {
   fs.cpSync(path.join(root, dir), path.join(src, dir), { recursive: true,
     filter: p => !p.includes('node_modules') });
-  fs.cpSync(path.join(root, dir), path.join(dest, dir), { recursive: true,
+  fs.cpSync(path.join(src, dir), path.join(dest, dir), { recursive: true,
     filter: p => !p.includes('node_modules') });
 }
 fs.cpSync(path.join(root, 'agent', 'node_modules'), path.join(dest, 'agent', 'node_modules'), { recursive: true });
+assert(fs.existsSync(path.join(fixtureModules, 'puppeteer-core', 'package.json')), 'local dependency fixture missing');
 fs.copyFileSync(path.join(root, 'index.html'), path.join(src, 'index.html'));
 fs.copyFileSync(path.join(root, 'index.html'), path.join(dest, 'index.html'));
 for (const file of ['installer-maintenance.ps1', 'backup-manifest.cjs', 'installer-lock.ps1']) fs.copyFileSync(path.join(root, 'tools', file), path.join(src, file));
@@ -66,9 +82,9 @@ try {
   const batchOriginal = fs.readFileSync(batchFile);
   fs.writeFileSync(batchFile, 'corrupt batch script');
   r = run(helper, ['-Action', 'Check']);
-  assert(r.out.includes('host/batch.jsx') || r.out.includes('host\\batch.jsx'), 'check catches non-required runtime corruption');
+  assert(r.out.includes('host/batch.jsx') || r.out.includes('host\\batch.jsx'), 'check catches non-required runtime corruption: ' + r.out.slice(-1200));
   r = run(helper, ['-Action', 'Backup', '-AllowInvalidSource']);
-  assert.equal(r.code, 2, 'corrupt non-required runtime is not validated as backup');
+  assert.equal(r.code, 2, 'corrupt non-required runtime is not validated as backup: ' + r.out.slice(-1200));
   fs.writeFileSync(batchFile, batchOriginal);
   r = run(helper, ['-Action', 'Restore', '-BackupId', previous]);
   assert.equal(r.code, 0, r.out);
@@ -80,7 +96,7 @@ try {
   assert(fs.existsSync(dest) && !fs.existsSync(interrupted),'interrupted replacement recovered');
   r = run(helper,['-Action','Recover']); assert.equal(r.code,0,'recovery retry is idempotent');
   const currentBackup = backupNames().find(n => n !== previous);
-  assert(currentBackup, 'current build saved before restore');
+  assert(currentBackup, 'current build saved before restore; backups: ' + backupNames().join(', ') + '; restore: ' + r.out.slice(-1200));
   const before = fs.readFileSync(manifest);
   const daemonInfo = path.join(work, 'agent-daemon.json');
   fs.writeFileSync(daemonInfo, JSON.stringify({port:1}));
@@ -112,5 +128,6 @@ try {
   r = run(helper, ['-Action', 'Restore', '-BackupId', previous]);
   assert.notEqual(r.code, 0); assert(fs.readFileSync(manifest).equals(before));
   console.log('PASS check healthy/broken, repair, backup, restore, corrupt/missing backup, locked folder, rollback. Test root: '+base);
+  if (!path.resolve(base).startsWith(path.resolve(os.tmpdir()) + path.sep)) throw Error('Unsafe fixture path');
   fs.rmSync(base, { recursive: true, force: true });
 } catch (e) { console.error(e); console.error('Test root retained: '+base); process.exitCode = 1; }

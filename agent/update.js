@@ -58,7 +58,26 @@ const ALLOWED_HOSTS = new Set([
   'codeload.github.com',
   'raw.githubusercontent.com'
 ]);
-const REQUIRED_FILES = ['index.html', 'dist/index.html', 'host/core.jsx', 'host/place.jsx', 'js/bridge/host.js', 'agent/run.js'];
+const BACKUP_REQUIRED_FILES = ['index.html', 'dist/index.html', 'host/core.jsx', 'host/place.jsx', 'js/bridge/host.js', 'agent/run.js'];
+const CORE_RUNTIME_FILES = [...BACKUP_REQUIRED_FILES,
+  ...['json', 'batch', 'export', 'agent'].map(name => `host/${name}.jsx`),
+  ...['login.js', 'update.js', 'lib.js', 'job.js', 'daemon.js', 'daemon-ctl.js', 'core/lib.js',
+    'vectorizer/job.js', 'daemon/server.js', 'daemon/ctl.js', 'package.json', 'package-lock.json'].map(name => `agent/${name}`)];
+// Capabilities introduced after the first React releases. An older archive may
+// omit them when its own panel/host/agent code does not use them.
+const RUNTIME_FEATURES = [
+  ['panel', '/host/import.jsx', 'host/import.jsx'],
+  ['panel', '/host/watch.jsx', 'host/watch.jsx'],
+  ['panel', '/host/magnific.jsx', 'host/magnific.jsx', 'agent/magnific.js', 'agent/magnific/client.js', 'agent/magnific/self-test.js'],
+  ['panel', '/host/reports.jsx', 'host/reports.jsx', 'agent/bug-reports.js'],
+  ['host/agent.jsx', 'autologin.js', 'agent/autologin.js'],
+  ['host/agent.jsx', 'hidden-launcher.exe', 'agent/hidden-launcher.exe'],
+  ['agent/update.js', 'update-applier.ps1', 'agent/update-applier.ps1'],
+  ['agent/update.js', 'update-request-lock.ps1', 'agent/update-request-lock.ps1'],
+  ['agent/vectorizer/job.js', './export-options', 'agent/vectorizer/export-options.js'],
+];
+const REQUIRED_FILES = [...CORE_RUNTIME_FILES, 'dist/csinterface.js', 'js/admin-config.js', 'js/whats-new.js',
+  ...RUNTIME_FEATURES.flatMap(([, , ...files]) => files)];
 const MAX_BYTES = 80 * 1024 * 1024;
 const BUILD_INFO = 'build-info.json';
 
@@ -257,12 +276,22 @@ function validateStaged(root, target) {
   rejectLinks(root);
   const version = readInstalledVersion(root);
   if (version !== target.version) throw new Error('Archive manifest version does not match the selected build.');
-  for (const rel of REQUIRED_FILES) if (!fs.existsSync(path.join(root, rel))) throw new Error('Archive is missing ' + rel + '.');
+  function requireFile(rel) {
+    if (!fs.statSync(path.join(root, rel), { throwIfNoEntry: false })?.isFile()) throw new Error('Archive is missing ' + rel + '.');
+  }
+  CORE_RUNTIME_FILES.forEach(requireFile);
   const html = fs.readFileSync(path.join(root, 'dist', 'index.html'), 'utf8');
+  const scripts = [];
   for (const match of html.matchAll(/(?:src|href)=["']([^"']+)["']/g)) {
     if (/^(https?:|data:|#)/i.test(match[1])) continue;
     const file = path.resolve(root, 'dist', match[1]);
-    if (!file.startsWith(path.resolve(root) + path.sep) || !fs.existsSync(file)) throw new Error('Archive has a missing or unsafe panel asset.');
+    if (!file.startsWith(path.resolve(root) + path.sep) || !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error('Archive has a missing or unsafe panel asset.');
+    if (/\.js$/i.test(file)) scripts.push(fs.readFileSync(file, 'utf8'));
+  }
+  for (const [source, reference, ...files] of RUNTIME_FEATURES) {
+    const usesFeature = source === 'panel' ? scripts.some(script => script.includes(reference))
+      : fs.readFileSync(path.join(root, source), 'utf8').includes(reference);
+    if (usesFeature) files.forEach(requireFile);
   }
   if (target.commit) {
     const info = readBuildInfo(root);
@@ -274,7 +303,7 @@ function validateBackup(root) {
   const meta = JSON.parse(fs.readFileSync(path.join(root, 'updater-backup.json'), 'utf8'));
   if (meta.format !== 1 || meta.version !== readInstalledVersion(root)) throw new Error('Backup identity mismatch.');
   const expected = meta.files || {};
-  for (const rel of REQUIRED_FILES) if (!expected[rel]) throw new Error('Backup missing ' + rel);
+  for (const rel of BACKUP_REQUIRED_FILES) if (!expected[rel]) throw new Error('Backup missing ' + rel);
   const actual = {};
   function walk(dir, prefix) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -325,18 +354,53 @@ function runApplier(args) {
   }
 }
 
+function leaseArgs(opts) {
+  return opts.requestLock ? ['-RequestLock', opts.requestLock, '-RequestOwner', String(process.pid)] : [];
+}
+
 async function check(opts, status) {
   const installed = installedIdentity(opts.install);
   writeStatus(status, { state: 'checking', current: installed.version, channel: opts.channel });
   const targets = await listTargets(opts);
   const backups = listBackups(opts.work);
-  const selected = targets[0];
+  const selected = opts.channel === 'stable'
+    ? targets.filter(t => compareVersions(t.version, installed.version) > 0).sort((a, b) => compareVersions(b.version, a.version))[0]
+    : targets[0];
   const different = !!selected && (selected.channel === 'commits'
     ? selected.commit !== installed.commit : selected.version !== installed.version || !!installed.commit);
-  writeStatus(status, { state: !selected ? 'noBuilds' : different ? 'available' : 'uptodate', current: installed.version,
+  writeStatus(status, { state: !targets.length ? 'noBuilds' : different ? 'available' : 'uptodate', current: installed.version,
     installed, channel: opts.channel, latest: selected ? selected.version : installed.version,
     selectedId: selected ? selected.id : '', targets: targets.map(({ url, sha256, ...display }) => display),
     notes: selected ? selected.notes : '', backups });
+}
+
+function verifiedDependencyLock(install, target) {
+  const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const liveAgent = path.join(install, 'agent');
+  const targetAgent = path.join(target, 'agent');
+  const installedFile = path.join(liveAgent, 'node_modules', '.package-lock.json');
+  try {
+    const installedBytes = fs.readFileSync(installedFile);
+    const installed = JSON.parse(installedBytes).packages;
+    const wanted = readJson(path.join(targetAgent, 'package-lock.json')).packages;
+    const { dependencies } = readJson(path.join(targetAgent, 'package.json'));
+    if (!installed || !wanted?.[''] || !dependencies) throw new Error('missing lock metadata');
+    for (const [name, range] of Object.entries(dependencies)) {
+      if (wanted[''].dependencies?.[name] !== range || !wanted[`node_modules/${name}`]) throw new Error(`unlocked dependency ${name}`);
+    }
+    for (const [rel, entry] of Object.entries(wanted)) {
+      if (!rel || entry.dev) continue;
+      if (!/^(?:node_modules\/(?:@[\w.-]+\/)?[\w.-]+)(?:\/node_modules\/(?:@[\w.-]+\/)?[\w.-]+)*$/.test(rel) ||
+          rel.split('/').some(part => part === '.' || part === '..') || entry.link) throw new Error(`unsupported dependency ${rel}`);
+      const actual = installed[rel];
+      if (entry.optional && !actual && !fs.existsSync(path.join(liveAgent, rel))) continue;
+      if (!actual || actual.version !== entry.version || actual.integrity !== entry.integrity ||
+          readJson(path.join(liveAgent, rel, 'package.json')).version !== entry.version) throw new Error(`dependency mismatch ${rel}`);
+    }
+    return crypto.createHash('sha256').update(installedBytes).digest('hex');
+  } catch (e) {
+    throw new Error('Installed agent dependencies could not be verified against this target. Use an installer for the target version. ' + e.message);
+  }
 }
 
 async function apply(opts, status) {
@@ -364,11 +428,13 @@ async function apply(opts, status) {
   const root = findStagedRoot(staging);
   if (!root) throw new Error('The archive does not contain CSXS/manifest.xml.');
   validateStaged(root, rel);
+  const dependencyLock = verifiedDependencyLock(opts.install, root);
   const backup = path.join(opts.work, 'backups', installed.version + '-' + stamp());
   writeStatus(status, { state: 'installing', current: installed.version, latest: rel.version, backup, targetId: rel.id });
   runApplier(['-Mode', 'apply', '-Source', root, '-Dest', opts.install, '-Backup', backup, '-Status', status,
     '-Version', rel.version, '-Previous', installed.version, '-TargetId', rel.id, '-Commit', rel.commit || '',
-    '-ExpectedCurrent', installed.version, '-ExpectedCommit', installed.commit]);
+    '-ExpectedCurrent', installed.version, '-ExpectedCommit', installed.commit, '-ExpectedDependencyLock', dependencyLock,
+    ...leaseArgs(opts)]);
   } finally {
     const tempRoot = path.resolve(os.tmpdir()) + path.sep;
     if (path.resolve(tmp).startsWith(tempRoot)) try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { }
@@ -380,11 +446,13 @@ function restore(opts, status) {
   if (!selected) throw new Error('Selected backup is invalid or missing.');
   const installed = installedIdentity(opts.install);
   const src = path.join(opts.work, 'backups', selected.id);
+  const dependencyLock = verifiedDependencyLock(opts.install, src);
   const backup = path.join(opts.work, 'backups', installed.version + '-before-restore-' + stamp());
   writeStatus(status, { state: 'installing', restoring: true, version: selected.version, targetId: selected.id });
   runApplier(['-Mode', 'restore', '-Source', src, '-Dest', opts.install, '-Backup', backup, '-Status', status,
     '-Version', selected.version, '-Previous', installed.version, '-TargetId', selected.id,
-    '-Commit', selected.commit || '', '-ExpectedCurrent', installed.version, '-ExpectedCommit', installed.commit]);
+    '-Commit', selected.commit || '', '-ExpectedCurrent', installed.version, '-ExpectedCommit', installed.commit,
+    '-ExpectedDependencyLock', dependencyLock, ...leaseArgs(opts)]);
 }
 
 async function main() {
@@ -400,9 +468,25 @@ async function main() {
   const opts = { action, work, install, status, repo: args.repo, channel, catalog: args.catalog, zip: args.zip,
     target: args.target, backup: args.backup };
 
-  if (action === 'check') return check(opts, status);
-  if (action === 'apply') return apply(opts, status);
-  return restore(opts, status);
+  if (args['start-before'] && !(Date.now() <= Number(args['start-before']))) throw new Error('Update request expired before the worker started. Try again.');
+  const lock = path.join(work, 'agent-update.lock');
+  const acquired = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+    path.join(__dirname, 'update-request-lock.ps1'), '-Work', work, '-Status', status, '-OwnerPid', String(process.pid)],
+  { windowsHide: true, encoding: 'utf8', timeout: 10000 });
+  if (acquired.error || acquired.status !== 0) {
+    const error = new Error(String(acquired.stderr || acquired.error?.message || 'Could not reserve the update request.').trim());
+    try { error.reported = path.resolve(JSON.parse(fs.readFileSync(lock, 'utf8')).status) === path.resolve(status); }
+    catch (e) { }
+    throw error;
+  }
+  opts.requestLock = lock;
+  try {
+    if (action === 'check') return await check(opts, status);
+    if (action === 'apply') return await apply(opts, status);
+    return restore(opts, status);
+  } finally {
+    fs.unlinkSync(lock);
+  }
 }
 
 if (require.main === module) {
@@ -419,4 +503,4 @@ if (require.main === module) {
 }
 
 module.exports = { compareVersions, parseVersion, readManifestVersion, readBuildInfo, installedIdentity,
-  catalogFromReleases, validateStaged, validateBackup, listBackups, check, apply, restore, APPLIER };
+  catalogFromReleases, validateStaged, validateBackup, listBackups, check, apply, restore, REQUIRED_FILES, APPLIER };

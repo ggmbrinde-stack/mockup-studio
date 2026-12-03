@@ -313,7 +313,7 @@ VB.MAX_INPUT_BYTES = 28 * 1024 * 1024;
    long-side size in pixels (0 = one pixel per point, i.e. "original").
    Returns the dpi to export at plus what it will cost, and whether the pixel
    budget - not the requested size - is what decided it. */
-VB.exportResolution = function (size, widthPts, heightPts) {
+VB.exportResolution = function (size, widthPts, heightPts, pixelLimit) {
   var w = Number(widthPts);
   var h = Number(heightPts);
   if (!isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) {
@@ -326,7 +326,9 @@ VB.exportResolution = function (size, widthPts, heightPts) {
   var dpiCeiling = 2400 / 72;
   if (pxPerPt > dpiCeiling) pxPerPt = dpiCeiling;
   var requestedDpi = Math.floor(pxPerPt * 72);
-  var byPixels = Math.sqrt(VB.MAX_INPUT_PIXELS / (w * h));
+  var limit = Number(pixelLimit);
+  if (!isFinite(limit) || limit < 100000 || limit > 6000000) limit = VB.MAX_INPUT_PIXELS;
+  var byPixels = Math.sqrt(limit / (w * h));
   var capped = false;
   if (pxPerPt > byPixels) { pxPerPt = byPixels; capped = true; }
   var resolution = Math.floor(pxPerPt * 72);

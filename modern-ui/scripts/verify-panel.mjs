@@ -71,6 +71,9 @@ const keysOf = (file) => {
 };
 const en = keysOf("en.ts");
 const pt = keysOf("pt.ts");
+const friendlyMap = /const friendlyErrorMap[^=]*=\s*\{([\s\S]*?)\};/.exec(read(join(appRoot, "src", "hooks", "use-host.ts")));
+if (!friendlyMap) failures.push("friendlyErrorMap not found");
+else for (const [, key] of friendlyMap[1].matchAll(/:\s*"([A-Za-z0-9_]+)"/g)) usedKeys.add(key);
 const missingEn = [...usedKeys].filter((k) => !en.has(k));
 if (missingEn.length) failures.push(`keys used by components but missing from en.ts: ${missingEn.join(", ")}`);
 for (const k of en) if (!pt.has(k)) failures.push(`en.ts key missing from pt.ts: ${k}`);

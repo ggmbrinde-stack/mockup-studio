@@ -1,10 +1,11 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const cp = require('child_process');
 const assert = require('assert');
 const root = path.resolve(__dirname, '..');
-const base = fs.mkdtempSync('C:\\workspace\\ms-menu-');
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ms-menu-'));
 const app = path.join(base, 'App Data');
 const home = path.join(base, 'User Profile');
 const temp = path.join(base, 'Temp (a&b) é');
@@ -103,5 +104,6 @@ try {
   assert.equal(fs.readFileSync(path.join(work,'keep.txt'),'utf8'),'user files');
   r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Panel is not installed.'));
   console.log('PASS final CMD healthy/older/newer/broken/absent checks, downgrade/concurrency guards, cancel, restore, partial uninstall; path with spaces, accents and shell characters.');
+  if (!path.resolve(base).startsWith(path.resolve(os.tmpdir()) + path.sep)) throw Error('Unsafe fixture path');
   fs.rmSync(base,{recursive:true,force:true});
 } catch(e) { console.error(e); console.error('Test root retained: '+base); process.exitCode=1; }

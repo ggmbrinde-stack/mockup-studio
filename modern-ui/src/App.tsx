@@ -9,6 +9,8 @@ import { StatusBar } from "@/components/StatusBar";
 import { VectorizeButton } from "@/components/VectorizeButton";
 import { Actions } from "@/components/Actions";
 import { SettingsAccordion } from "@/components/SettingsAccordion";
+import { BugReports } from "@/components/BugReports";
+import { MagnificPanel } from "@/components/MagnificPanel";
 import { HistoryPanel } from "@/components/HistoryPanel";
 import { LogPanel } from "@/components/LogPanel";
 import { UpdatesPanel } from "@/components/UpdatesPanel";
@@ -152,6 +154,8 @@ function Panel() {
       <Actions />
       <div id="lastExport" className="hint"></div>
       <SettingsAccordion />
+      <MagnificPanel />
+      <BugReports />
       <HistoryPanel />
       <LogPanel />
       <UpdatesPanel />

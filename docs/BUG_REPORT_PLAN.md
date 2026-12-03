@@ -1,4 +1,10 @@
-# Bug-report plan (not implemented)
+# Bug reports (local feature implemented; remote sending disabled)
+
+The React panel now shows **Bug reports** with an EN/PT notice, local list, details, delete control and saved preference. Host `reports.jsx` creates redacted reports after terminal vectorization or daemon failures and after cancellation, under `Documents\VectorizerBridge\bug-reports`. It writes a temporary file and renames it, retaining at most 20 reports or 30 days. The panel never reads artwork to prepare reports. The sender interface in `agent/bug-reports.js` is **not invoked by the installed runtime**, and the current preference cannot authorize a destination that has not been specified.
+
+The disposable checker `node tools/test-bug-reports.cjs` runs the actual host report functions against a fake Illustrator/File API and exercises the Node sender against local mock responses. It tests consent, revoked/older reports, redaction, atomic writes, retention, cancellation codes, receipts, retries, endpoint allowlisting and size limits. `tools/test-vectorization.cjs` also asserts failure stage/code events without changing placement semantics. Neither checker is a real Illustrator or TLS endpoint test.
+
+Before enabling remote delivery, provide the company-owned HTTPS URL, host allowlist, server idempotency contract (`Idempotency-Key` equals `reportId`), auth decision, approved EN/PT destination-specific notice, retention/deletion policy, and a separate approved test endpoint/account. After those are reviewed, implement endpoint-specific consent (`destination` and `noticeVersion: 1`), background scheduling after failure (never at startup), bounded retry delays and an end-to-end TLS/certificate test. Existing saved local-only preferences (`noticeVersion: 0`, empty destination) must require renewed consent. No endpoint or authentication method was invented in this checkout.
 
 ## Local report
 
@@ -19,4 +25,4 @@ The sender must have a **company-controlled HTTPS intake endpoint**. Use system 
 3. Server retention period, access permissions and deletion procedure for employee-submitted diagnostics, plus a notice/consent wording approved for the team.
 4. A test endpoint and test account so opt-in, revoke, offline retry, duplicate handling and rejection can be verified without sending production reports.
 
-Until those details exist, keep remote sending unimplemented and local-only. Do not guess an endpoint or include a secret in the bundle.
+Until those details exist, keep remote delivery disabled and local-only. Do not guess an endpoint or include a secret in the bundle.

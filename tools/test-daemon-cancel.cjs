@@ -20,7 +20,7 @@ fs.writeFileSync(childSource, `
 const fs=require('fs'),http=require('http');
 const record=process.argv[2],profile=process.argv[3];
 let server=http.createServer((req,res)=>{
- if(req.url==='/health'){res.end(JSON.stringify({ok:true,workers:1}));return}
+ if(req.url==='/health'){res.end(JSON.stringify({ok:true,workers:1,pid:process.pid,profile}));return}
  if(req.url==='/stop'){res.end(JSON.stringify({ok:true}));setTimeout(()=>server.close(()=>process.exit(0)),700);return}
  res.statusCode=503;res.end(JSON.stringify({state:'busy'}));
 });
@@ -64,21 +64,28 @@ async function main() {
     await until(() => read()?.port);
     const job = path.join(base, 'active-job.json');
     fs.writeFileSync(job, JSON.stringify({ state:'loading', time:Date.now(), pid:daemon.pid, viaDaemon:true }));
-    const stopping = cp.spawn(process.execPath, [ctl,'stop','--work',work], { stdio:['ignore','pipe','pipe'] });
+    const result = path.join(work, 'signin-stop-test.json');
+    const stopping = cp.spawn(process.execPath, [ctl,'stop','--work',work,'--result',result], { stdio:['ignore','pipe','pipe'] });
     let out = '', err = '';
     stopping.stdout.on('data', b => out += b);
     stopping.stderr.on('data', b => err += b);
-    await until(() => read()?.state === 'stopping');
+    await until(() => read()?.state === 'stopping' || stopping.exitCode !== null, 22000);
+    assert.equal(read()?.state, 'stopping', err || out || 'daemon did not acknowledge stop');
     const during = await run();
     assert.equal(during.state, 'error');
     assert.match(during.message, /stopping/);
     const code = await new Promise(resolve => stopping.on('exit', resolve));
     assert.equal(code, 0, err || out);
+    assert.deepEqual(JSON.parse(fs.readFileSync(result, 'utf8')), { ok: true, state: 'stopped' });
     assert.equal(read(), null, 'record removed only after daemon process exits');
     assert.equal(await run(), null, 'immediate retry may use the free profile');
     console.log('ok active daemon cancellation blocks fallback until exit, then permits retry');
 
     const dead = 99999999;
+    fs.writeFileSync(record, JSON.stringify({ state:'stopping', pid:dead, browserPid:dead, profile, token:'old' }));
+    const recovered = cp.spawnSync(process.execPath, [ctl,'stop','--work',work,'--result',result], { encoding:'utf8', timeout:8000 });
+    assert.equal(recovered.status, 0, recovered.stderr || recovered.stdout);
+    assert.equal(read(), null);
     fs.writeFileSync(record, JSON.stringify({ state:'stale', time:Date.now()-500000, pid:dead, port:9, profile, token:'old' }));
     assert.equal(await run(), null);
     assert.equal(read(), null, 'dead stale record is removed');
@@ -86,6 +93,10 @@ async function main() {
     const unanswered = await run();
     assert.equal(unanswered.state, 'error', 'unanswered daemon with live PID cannot fall back');
     assert(read(), 'unanswered live daemon record retained');
+    const timedOut = cp.spawnSync(process.execPath, [ctl,'stop','--work',work,'--result',result], { encoding:'utf8', timeout:18000 });
+    assert.equal(timedOut.status, 1, timedOut.stderr || timedOut.stdout);
+    assert.deepEqual(JSON.parse(fs.readFileSync(result, 'utf8')), { ok: false, state: 'stop-timeout' });
+    assert.equal(read()?.pid, process.pid, 'unanswered stop retains the profile guard');
     assert.equal((await tryDaemon({ work, profile, noDaemon:true })).state, 'error', 'forced one-shot cannot reuse occupied profile');
     fs.writeFileSync(record, JSON.stringify({ state:'starting', time:Date.now()-500000, pid:process.pid, profile }));
     const pending = await run();
@@ -100,6 +111,10 @@ async function main() {
     const invalid = cp.spawnSync(process.execPath, [ctl,'start','--work',work,'--profile',profile], { encoding:'utf8', timeout:8000 });
     assert.notEqual(invalid.status, 0);
     assert.match(invalid.stdout, /profile-unknown/);
+    const refused = cp.spawnSync(process.execPath, [ctl,'stop','--work',work,'--result',result], { encoding:'utf8', timeout:8000 });
+    assert.equal(refused.status, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(result, 'utf8')), { ok: false, state: 'profile-unknown' });
+    assert.equal(fs.readFileSync(record, 'utf8'), '{broken');
     console.log('ok dead stale record clears; live startup timeout refuses fallback and second daemon');
   } finally {
     try { daemon.kill(); } catch { }

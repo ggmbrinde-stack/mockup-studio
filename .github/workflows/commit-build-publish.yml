@@ -1,0 +1,66 @@
+# This workflow must live on protected main. workflow_run uses this default-branch
+# workflow, never the workflow file or publisher script from the develop commit.
+name: Publish commit build
+
+on:
+  workflow_run:
+    workflows: [Commit build]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: commit-build-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      vars.COMMIT_BUILD_PUBLISH_ENABLED == 'true' &&
+      github.repository == 'ggmbrinde-stack/mockup-studio' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'develop' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id
+    runs-on: windows-latest
+    environment: commit-build-publish
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out trusted default-branch publisher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download only this successful build run's artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-commit-builds
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/commit-builds
+      - name: Publish or resume exact-SHA releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ github.event.workflow_run.head_sha }}
+          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
+          UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+          UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: node tools/publish-commit-builds.cjs "$env:RUNNER_TEMP/commit-builds"
+      - name: Retain newest 20 commit builds
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --paginate --jq '.[] | select(.prerelease and (.tag_name | test("^build-[0-9a-f]{40}$"))) | .tag_name' | tail -n +21 | while read -r tag; do
+            gh release delete "$tag" --yes --cleanup-tag
+          done
