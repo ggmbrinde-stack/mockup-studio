@@ -31,7 +31,7 @@ apply. Re-check before relying on an entry. The Codex-era inventory is in
 |---|---|---|
 | Node.js / npm | 26.14.0 / 11.21.3 | Verified (tests ran) |
 | Git | 2.56.1 | Verified |
-| GitHub CLI `gh` | 2.106.0 | Present; **not logged in** |
+| GitHub CLI `gh` | 2.106.0 | Verified: logged in as `ggmbrinde-stack`; Git uses it for GitHub logins (`gh auth setup-git`). Use it for branches, tags, releases, PRs and workflow runs. The repository is **public**. |
 | RTK | 1.3.0 (WinGet) | Present on `PATH`; no Claude Code hook configured |
 | Windows `tar` | `C:\Windows\System32\tar.exe` | Needed by `test-updater.cjs` and `test-commit-publish.cjs`; run them from PowerShell. Git Bash's GNU `tar` fails on `C:` paths. |
 | Adobe Illustrator | 2026 30.8.2, 2027 31.0.0 (reported 2026-12-02) | Not exercised by agents |

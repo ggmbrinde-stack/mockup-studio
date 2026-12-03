@@ -85,8 +85,8 @@ remote bug reports, the Drime remote copy, PowerShell permission rules.
 2. **Publish releases:** whether to publish 3.0.7 (or the next version) as a GitHub release.
 3. **README "development frozen" wording** versus ongoing approved work.
 4. **`INSTALL.md` is Portuguese** (user-facing): translate, or keep for Portuguese-speaking colleagues.
-5. Versioning `..\design\` and `..\tools\`; bug report endpoint; `gh auth login` for branch
-   protection and PR/CI work.
+5. Versioning `..\design\` and `..\tools\`; bug report endpoint; branch protection for `main` and
+   `experimental` (none set; `gh` is logged in and can apply it).
 
 Decided 2026-12-03: everyday branch is `experimental`; `agent/hidden-launcher.exe` is committed. The old
 checkout keeps three local branches (all already in `main`) and stale worktree links from OpenCode,
