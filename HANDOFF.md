@@ -6,8 +6,9 @@ Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are
 ## Current state (checked 2026-12-03)
 
 - **Checkout:** `C:\Users\User\Videos\GGM\repos\mockup-studio`, branch `experimental` (renamed from
-  `migration/2026-11-30`, which was removed from GitHub). All work is committed: `d0fe697` (feature
-  work) and the docs/Claude Code setup commit after it.
+  `migration/2026-11-30`, which was removed from GitHub). Committed: `d0fe697` (feature work) and the
+  docs/Claude Code setup commits after it. **Uncommitted:** the session setup (new `CLAUDE.md` and
+  `docs/REFERENCE.md`, `AGENTS.md` trimmed with session models, extra ask rules, role-file updates).
 - **Branches:** `main` = release 3.0.7 at `707cb37`, now tagged `3.0.7`; `experimental` = everyday work.
   No other branches on GitHub. See Branches in `AGENTS.md`.
 - **Releases:** the newest GitHub release is **3.0.0**; 3.0.1 to 3.0.7 were never published, so the
@@ -88,14 +89,16 @@ remote bug reports, the Drime remote copy, PowerShell permission rules.
 5. Versioning `..\design\` and `..\tools\`; bug report endpoint; branch protection for `main` and
    `experimental` (none set; `gh` is logged in and can apply it).
 
-Decided 2026-12-03: everyday branch is `experimental`; `agent/hidden-launcher.exe` is committed. The old
+Decided 2026-12-03: everyday branch is `experimental`; `agent/hidden-launcher.exe` is committed;
+specialists (Coding, Installer, Reviewer) run as separate sessions by default, subagents only for
+quick jobs, with the models and efforts in `AGENTS.md` Roles; UI/UX gets its own chat later. The old
 checkout keeps three local branches (all already in `main`) and stale worktree links from OpenCode,
 Onlook and Orca; left untouched.
 
 ## Next action
 
-1. **Coding** (QA 1): fix or retire the two failing legacy suites so `verify-all` returns 0.
-2. **Installer** (QA 3): rebuild the CMD from the current `dist/`, verify payload hashes; then, with
+1. **Coding session** (Sonnet 5.5, medium; QA 1): fix or retire the two failing legacy suites so `verify-all` returns 0.
+2. **Installer session** (QA 3): rebuild the CMD from the current `dist/`, verify payload hashes; then, with
    approval, install on this PC and test in Illustrator (panel opens, version, one and several items,
    cancel, Warm Chrome).
 

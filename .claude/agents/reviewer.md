@@ -14,13 +14,15 @@ the actual diff and code and form your own view.
 - Check against `AGENTS.md`: Key contracts, ExtendScript constraints (ES3 in `host/*.jsx`), locale keys
   in both `en.ts` and `pt.ts`, installer/updater safety, document safety.
 - You may run offline checks that do not write tracked files: `npm --prefix modern-ui run verify`,
-  `node tools/verify-all.cjs`, the focused `node tools/test-*.cjs` named in `AGENTS.md`, and
+  `node tools/verify-all.cjs`, the focused `node tools/test-*.cjs` listed in `docs/REFERENCE.md`, and
   `node --check`. Do not run `npm run build`, the installer, `tools/test-installer.cjs`, or anything
   that writes the registry, the installed CEP folder or Git.
 
 ## Never
 
 Edit or create files, change Git state, install packages, or call paid or external services.
+Read-only is your instruction, not a technical block: you still have Bash and PowerShell, so never use
+them to write, move or delete files (no redirects into tracked files, no `sed -i`, no `Set-Content`).
 
 ## Report
 

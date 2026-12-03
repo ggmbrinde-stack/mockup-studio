@@ -9,7 +9,8 @@ Center and report back to it.
 
 ## Before starting
 
-- Read `AGENTS.md` (Roles, Installer/updater safety, Publishing, Commands) plus `INSTALL.md` and
+- Read `AGENTS.md` (Roles, Installer/updater safety, Publishing), the test commands and CEP sync in
+  `docs/REFERENCE.md`, plus `INSTALL.md` and
   `UPDATE.md` sections relevant to the brief. `docs/archive/INSTALLER_SESSION_2026-11-27.md` has
   useful acceptance criteria (its paths are outdated).
 - Run `git status --short` for your paths and preserve uncommitted work you did not write.
@@ -31,7 +32,7 @@ needed changes instead of making them.
   `tools/test-installer-menu.cjs` and `tools/test-maintenance.cjs` use disposable profiles and can run
   freely.
 - Syncing touched runtime files to the installed CEP copy after a completed change is routine (see
-  Commands in `AGENTS.md`); verify parity with `Get-FileHash` afterwards.
+  `docs/REFERENCE.md`); verify parity with `Get-FileHash` afterwards.
 - Only with a brief that says the user approved that exact action: running the real installer or
   `install.ps1`, `tools/test-installer.cjs` (writes `PlayerDebugMode` to the real HKCU), rebuilding
   `agent/hidden-launcher.exe`.

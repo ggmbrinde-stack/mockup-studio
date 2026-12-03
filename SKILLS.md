@@ -16,7 +16,7 @@ apply. Re-check before relying on an entry. The Codex-era inventory is in
 | Entry | Status | Notes |
 |---|---|---|
 | Claude Code, desktop app (Code tab) | Verified | Loads `AGENTS.md` automatically (no `CLAUDE.md`). `claude` CLI is not on the Git Bash `PATH`. |
-| Project agents `coder`, `reviewer`, `installer` | Present, untested | `.claude/agents/`. Roles and file ownership in `AGENTS.md`. |
+| Project agents `coder`, `reviewer`, `installer` | Present, untested | `.claude/agents/`. Role files for the specialist sessions (also usable as subagents for quick jobs). Roles and file ownership in `AGENTS.md`. |
 | Built-in agents Explore, Plan | Present | Read-only search and planning helpers. |
 | Project skill `/handoff` | Present, untested | `.claude/skills/handoff/`: writes the `HANDOFF.md` checkpoint. |
 | Built-in `/code-review`, `/security-review`, `/simplify` | Present | Use on demand; `/code-review` complements the `reviewer` agent. |
