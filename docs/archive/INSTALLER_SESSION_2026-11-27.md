@@ -1,3 +1,5 @@
+> **Archived 2026-12-03.** Brief for the 2026-11-27 Codex installer repair session (old checkout path, old model names). Its acceptance criteria are still a useful checklist for the Installer role; the paths and session setup are not current.
+
 # Mockup Studio - installer repair session
 
 Prepared: 2026-11-27

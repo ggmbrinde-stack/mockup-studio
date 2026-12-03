@@ -1,5 +1,24 @@
 # Mockup Studio — UI/UX and Design Guide
 
+> **Status (2026-12-03): partly outdated, refresh pending.** This guide was written for the pre-3.0.0
+> native panel. The live panel is the React 19 + Vite + Tailwind app in `modern-ui/` (built to `dist/`).
+> Until this file is refreshed:
+>
+> - **Obsolete:** "What exists today", the `css/style.css` tokens, rule 1 "Vanilla only", the
+>   `js/locales/*.js` and element-id rules, and the file column of the Design ↔ Code Sync table.
+> - **Current equivalents:** UI primitives in `modern-ui/src/components/ui/` (accordion, button,
+>   checkbox, dialog, input, label, popover, scroll-area, select, separator, sheet, tabs, textarea,
+>   toast); tokens in `modern-ui/tailwind.config.js`, `src/index.css`, `src/globals.css`; strings in
+>   `modern-ui/src/locales/en.ts` and `pt.ts`.
+> - **Still applies:** the design goal, 240-460 px widths, offline assets (no CDN, web fonts or remote
+>   images), no startup network calls, no continuous animations, keyboard/focus/accessibility rules,
+>   bilingual EN/PT, reuse-first component policy, and the rules for maintaining the sync table.
+> - **Unverified in the React panel:** Illustrator theme detection via
+>   `CSInterface.THEME_COLOR_CHANGED_EVENT` (no reference in `modern-ui/src`; `index.css` has a
+>   `prefers-color-scheme` block).
+> - Current design file: `..\design\VectorizerBridge-3.0.0.pen` (the table below describes the older
+>   `VectorizerBridge-UI.pen`).
+
 Read this with `AGENTS.md`. It covers the CEP panel only (`index.html`, `css/style.css`, `js/**`,
 `modules/**`); Illustrator host scripts and the Node agent are out of scope here.
 
@@ -128,7 +147,7 @@ For a ~12-control docked panel, hand-written CSS on the existing tokens beats an
 Design intent lives in the pen.dev document **outside this repository**:
 
 - `.pen` file: `..\design\VectorizerBridge-UI.pen`
-  (absolute: `C:\Users\user\Videos\BestOfGifts_Master\vector_illust\design\VectorizerBridge-UI.pen`)
+  (absolute: `C:\Users\User\Videos\GGM\repos\design\VectorizerBridge-UI.pen`)
 - Pen document format `2.22`, 28 top-level frames, ~1 234 nodes, own `themes.mode = [light, dark]`,
   variables (`panel-bg`, `surface`, `surface-alt`, `border`, `border-strong`, `text-primary`, …),
   and one import: `pencil:shadcn.lib.pen`.
