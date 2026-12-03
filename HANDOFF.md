@@ -6,22 +6,23 @@ Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are
 ## Current state (checked 2026-12-03)
 
 - **Checkout:** `C:\Users\User\Videos\GGM\repos\mockup-studio`, branch `experimental` (renamed from
-  `migration/2026-11-30`, which was removed from GitHub). Committed: `d0fe697` (feature work) and the
-  docs/Claude Code setup commits after it. **Uncommitted:** the session setup (new `CLAUDE.md` and
-  `docs/REFERENCE.md`, `AGENTS.md` trimmed with session models, extra ask rules, role-file updates).
+  `migration/2026-11-30`, which was removed from GitHub). HEAD `1986e3c` (verify-all fix) on top of
+  `3f6c281` (session setup) and `d0fe697` (feature work); nothing pushed. **Uncommitted:** the reviewed
+  PNG export fix (`host/core.jsx`, `batch.jsx`, `export.jsx`, `tools/test-vectorization.cjs`,
+  `test-magnific.cjs`), the rebuilt `Install-Mockup-Studio.cmd`, the standing-sessions edits to
+  `AGENTS.md`/`SKILLS.md`; untracked `tmp/` (an unreviewed side CMD, do not ship). Edits outside Git:
+  `../tools/fake-illustrator.cjs`, `../tools/verify-host.cjs` (new export-scale and size-guard cases).
 - **Branches:** `main` = release 3.0.7 at `707cb37`, now tagged `3.0.7`; `experimental` = everyday work.
   No other branches on GitHub. See Branches in `AGENTS.md`.
 - **Releases:** the newest GitHub release is **3.0.0**; 3.0.1 to 3.0.7 were never published, so the
   panel's stable update check cannot offer them. Colleagues got 3.0.7 from the CMD installer.
 - **Version:** 3.0.7 (`CSXS/manifest.xml`).
 - **Panel bundle:** `dist/assets/index-0r6sFMfQ.js`; no `modern-ui/src` file is newer than it.
-- **Installed CEP copy** (`%APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge`): present,
-  3.0.7, but **out of date**: it runs `index-Bpp3PyyK.js`; `dist/index.html`, `host/agent.jsx`,
-  `host/batch.jsx`, `host/magnific.jsx`, `agent/autologin.js`, `agent/login.js`, `agent/update.js`,
-  `agent/daemon/ctl.js` and `agent/update-applier.ps1` differ from source; `agent/update-request-lock.ps1`
-  and `agent/hidden-launcher.exe` are missing there.
-- **Installer:** `Install-Mockup-Studio.cmd` was last written 2026-12-03 09:32, before the panel rebuild
-  at 09:41, so it may embed the older bundle. Payload not checked today.
+- **Installed CEP copy** (`%APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge`): synced
+  2026-12-03; every file in `host/`, `dist/`, `agent/` (without `node_modules`) matches the working tree
+  by SHA-256 (rechecked by the Command Center).
+- **Installer:** `Install-Mockup-Studio.cmd` rebuilt 2026-12-03 from the working tree with the PNG fix,
+  SHA-256 `144D6F45…30761B5`; 61 embedded files match the source, menu/maintenance tests exit 0.
 - **Preserved, do not touch:** old checkout `C:\Users\User\Videos\BestOfGifts_Master\repos\mockup-studio`;
   recovery checkpoint `..\_migration-checkpoint-20261202\` and the two `..\Mockup-Studio-*-20261202.zip`.
   Drime remote copy: reported pending since 2026-12-02.
@@ -37,7 +38,8 @@ Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are
 | Installer maintenance menu (Check/Repair/Restore) | Disposable-profile tests reported passing 2026-12-02 | `INSTALL.md` |
 | Vectorization repair, Warm Chrome cancellation | Simulations pass | `host/batch.jsx`, `host/agent.jsx` |
 | Sign-in handover + hidden launcher (2026-12-03, undocumented until now) | Test passes | `modern-ui/src/lib/sign-in-handover.ts`, `VB.signInHandover` in `host/agent.jsx`, `agent/hidden-launcher.exe` from `tools/HiddenLauncher.cs` |
-| `VB.exportSelection` gained a `pixelLimit` parameter | Breaks one legacy check (below) | `host/export.jsx` |
+| `VB.exportSelection` gained a `pixelLimit` parameter | Check updated in `1986e3c` | `host/export.jsx` |
+| PNG export fix (uncommitted): Illustrator ignores PNG `resolution`, so exports were 1 px/pt; new `VB.exportPng` sets a percentage scale (cap 776.19%, about 2 MP; Magnific up to 6 MP), activates the temp doc and retries once on a missing file; `duplicateFailed`/`artboardFailed` kept as own codes | Reviewer approved twice; offline checks pass; focus-loss cause is unproven | `host/core.jsx`, `batch.jsx`, `export.jsx`; notes `png-export-failure-diagnosis.md` (session notes) |
 | Claude Code setup and doc reset (this session) | Done | `AGENTS.md`, `SKILLS.md`, this file, `.claude/`, `.gitignore`, `docs/archive/` |
 
 `CHANGELOG.md` has no entries yet for most of these; write them at release time.
@@ -50,24 +52,24 @@ Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are
 - `node tools/test-updater.cjs`, `test-commit-publish.cjs`: 0 from PowerShell (they fail in Git Bash
   because GNU `tar` cannot handle `C:` paths)
 - `node --check` on `agent/update.js`, `login.js`, `autologin.js`, `daemon/ctl.js`: 0
-- `node tools/verify-all.cjs`: **1**. 5 of 7 checks pass (six suites plus a JS syntax check),
-  including `../tools/verify-host.cjs`. Failing:
-  - *whats-new / tour* (known since 2026-11-27): legacy `js/whats-new.js` has no 3.0.7 entry and its
-    keys are missing from the legacy locales.
-  - *gemini in chrome* (new): `tools/verify-ai-image.cjs` expects the old two-parameter
-    `exportSelection` signature. Gemini is disabled, so this is a stale check, not a user-facing bug.
+- `node tools/verify-all.cjs`: **0** (6 checks, incl. `../tools/verify-host.cjs` as "panel wiring").
+  The *whats-new / tour* suite is retired (legacy panel); `js/whats-new.js` still has no 3.0.7 entry,
+  so the live What's new button stays hidden. Re-point the suite to `modern-ui/src/locales` at release.
+- After the PNG fix: `verify-host`, `verify-all`, `test-vectorization`, `test-magnific` all 0 (rerun by
+  the Command Center); `test-installer-menu`, `test-maintenance` 0 (Installer).
 - Permission rules: `git clean` is denied for Bash (tested); the PowerShell rules load but were not
   exercised.
 - Independent review of this setup (general-purpose agent following `reviewer.md`): 2 important and
   4 minor findings (missing PowerShell rules, unowned files, overlapping test ownership, dropped
   packaging/event rules, small factual slips), all fixed in this session.
 
-Not run today: panel build, installer tests (`test-installer*.cjs`, `test-maintenance.cjs`), lint.
+Not run today: panel build, `test-installer.cjs` (writes the registry), lint.
 
 ## Not verified
 
 Real Illustrator load of the current code, signed-in vectorizer.ai run, live Warm Chrome, a real
-install or CMD run on this PC, CMD payload against current source, GitHub Actions, a paid Magnific run,
+install or CMD run on this PC, that Illustrator honours the PNG scale and writes nothing from an
+inactive document (the PNG fix's premise), larger-input upload time and Magnific cost, GitHub Actions, a paid Magnific run,
 remote bug reports, the Drime remote copy, PowerShell permission rules.
 
 ## Decisions to preserve
@@ -90,17 +92,21 @@ remote bug reports, the Drime remote copy, PowerShell permission rules.
    `experimental` (none set; `gh` is logged in and can apply it).
 
 Decided 2026-12-03: everyday branch is `experimental`; `agent/hidden-launcher.exe` is committed;
-specialists (Coding, Installer, Reviewer) run as separate sessions by default, subagents only for
-quick jobs, with the models and efforts in `AGENTS.md` Roles; UI/UX gets its own chat later. The old
+specialists are standing sessions named `Mockup Studio · <Role>` (Coding, Complex Coding, Installer,
+Reviewer) in sidebar section `Mockup_Studio`, briefed by `SendMessage` and reporting back the same way
+(`notify_when_idle` does not reach them); nobody messages the Boss session unless the user says so;
+subagents only for quick jobs; UI/UX gets its own chat later. The old
 checkout keeps three local branches (all already in `main`) and stale worktree links from OpenCode,
 Onlook and Orca; left untouched.
 
 ## Next action
 
-1. **Coding session** (Sonnet 5.5, medium; QA 1): fix or retire the two failing legacy suites so `verify-all` returns 0.
-2. **Installer session** (QA 3): rebuild the CMD from the current `dist/`, verify payload hashes; then, with
-   approval, install on this PC and test in Illustrator (panel opens, version, one and several items,
-   cancel, Warm Chrome).
+1. **User test in Illustrator** after a full quit and reopen: panel opens, version, one and several
+   items, cancel, Warm Chrome, sign-in; a 100 pt item should export at about 776 px; switch documents
+   during a batch; watch for `exportFailed`.
+2. After a passing test, with approval: commit the PNG fix, the rebuilt CMD and the doc edits.
+3. Later: Reviewer nit (invalid-size early return in `VB.exportResolution` lacks `fitPixels`, unreachable
+   today); re-point the whats-new suite and add a What's new entry at release.
 
 ## Resume
 

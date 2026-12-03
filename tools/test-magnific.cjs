@@ -56,7 +56,7 @@ async function main() {
 
     const coreSource = fs.readFileSync(path.join(__dirname, '../host/core.jsx'), 'utf8');
     const resolutionFunction = coreSource.slice(coreSource.indexOf('VB.exportResolution = function'), coreSource.indexOf('/* Fit a temporary document'));
-    const geometry = { MAX_INPUT_PIXELS: 2097252 };
+    const geometry = { MAX_INPUT_PIXELS: 2097252, PNG_MAX_SCALE: 776.19 };
     vm.runInNewContext(resolutionFunction, { VB: geometry, Math, Number, isFinite });
     assert(geometry.exportResolution(3000, 2000, 2000).pixels <= 2097252, 'vectorizer default cap stays fixed');
     assert(geometry.exportResolution(3000, 2000, 2000, 1500000).pixels <= 1500000, '4x export fits API output budget');

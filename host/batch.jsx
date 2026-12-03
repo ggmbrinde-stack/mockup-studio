@@ -137,23 +137,9 @@ VB.prepareBatch = function (pngLongSide) {
         if (!tempUnion || !(tempUnion.width > 0.01) || !(tempUnion.height > 0.01)) tempUnion = union;
         if (!VB.fitArtboard(tempDoc, tempUnion)) throw new Error("artboardFailed");
 
-        var exportOpts = new ExportOptionsPNG24();
-        exportOpts.antiAliasing = true;
-        exportOpts.transparency = true;
-        exportOpts.artBoardClipping = true;
         var fit = VB.exportResolution(size, tempUnion.width, tempUnion.height);
-        exportOpts.resolution = fit.resolution;
-        tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
-        if (!pngFile.exists || pngFile.length < 10) throw new Error("exportFailed: PNG " + (pngFile.exists ? "too short (" + pngFile.length + " bytes)" : "missing"));
-        var byteGuard = 0;
-        while (pngFile.length > VB.MAX_INPUT_BYTES && fit.resolution > 8 && byteGuard < 3) {
-          byteGuard++;
-          fit.resolution = Math.max(8, Math.floor(fit.resolution * 0.7));
-          exportOpts.resolution = fit.resolution;
-          try { pngFile.remove(); } catch (rmE) { }
-          tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
-        }
-        if (!pngFile.exists || pngFile.length < 10) throw new Error("exportFailed: PNG " + (pngFile.exists ? "too short (" + pngFile.length + " bytes)" : "missing"));
+        var pngErr = VB.exportPng(tempDoc, pngFile, fit);
+        if (pngErr) throw new Error("exportFailed: " + pngErr);
         VB.log("prepareBatch item " + ei + " resolution=" + fit.resolution + " px=" + fit.pixels);
         pngPaths.push(pngFile.fsName);
         items[ei].pngPath = pngFile.fsName;
@@ -161,7 +147,10 @@ VB.prepareBatch = function (pngLongSide) {
         VB.log("prepareBatch export error item " + ei + ": " + expE);
         if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce) { } }
         try { if (ddoc) app.activeDocument = ddoc; } catch (ae) { }
-        return VB.toJSON({ ok: false, error: "exportFailed", failedIndex: ei });
+        // Keep the codes the panel can explain instead of folding them into exportFailed.
+        var expCode = String(expE && expE.message || "");
+        if (expCode !== "duplicateFailed" && expCode !== "artboardFailed") expCode = "exportFailed";
+        return VB.toJSON({ ok: false, error: expCode, failedIndex: ei });
       } finally {
         if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce2) { } }
         try { if (ddoc) app.activeDocument = ddoc; } catch (ae2) { }
@@ -374,27 +363,12 @@ VB.exportBatchItem = function (index, pngLongSide, jobId) {
     if (!tempUnion || !(tempUnion.width > 0.01) || !(tempUnion.height > 0.01)) tempUnion = union;
     if (!VB.fitArtboard(tempDoc, tempUnion)) return VB.toJSON({ ok: false, error: "artboardFailed" });
 
-    var exportOpts = new ExportOptionsPNG24();
-    exportOpts.antiAliasing = true;
-    exportOpts.transparency = true;
-    exportOpts.artBoardClipping = true;
     // Budget the export in pixels, not only in long side: "Original (1 px/pt)" on a large
     // artboard used to produce a 100+ megapixel PNG that vectorizer.ai will not vectorize
     // (it opens its pre-crop size dialog instead, and the item ends as "no download").
     var fit = VB.exportResolution(size, tempUnion.width, tempUnion.height);
-    exportOpts.resolution = fit.resolution;
-    tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
-    if (!pngFile.exists || pngFile.length < 10) return VB.toJSON({ ok: false, error: "exportFailed" });
-    // A 3 megapixel PNG can still be large if it is noisy; the site's limit is 30 MB.
-    var byteGuard = 0;
-    while (pngFile.length > VB.MAX_INPUT_BYTES && fit.resolution > 8 && byteGuard < 3) {
-      byteGuard++;
-      fit.resolution = Math.max(8, Math.floor(fit.resolution * 0.7));
-      exportOpts.resolution = fit.resolution;
-      try { pngFile.remove(); } catch (rmE) { }
-      tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
-    }
-    if (!pngFile.exists || pngFile.length < 10) return VB.toJSON({ ok: false, error: "exportFailed" });
+    var pngErr = VB.exportPng(tempDoc, pngFile, fit);
+    if (pngErr) { VB.log("exportBatchItem " + index + " export failed: " + pngErr); return VB.toJSON({ ok: false, error: "exportFailed" }); }
     VB.log("exportBatchItem " + index + " resolution=" + fit.resolution + " px=" + fit.pixels + (fit.capped ? " (capped by " + VB.MAX_INPUT_PIXELS + " px budget)" : ""));
 
     VB._currentOriginalItem = src;

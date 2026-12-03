@@ -32,7 +32,8 @@ apply. Re-check before relying on an entry. The Codex-era inventory is in
 | Node.js / npm | 26.14.0 / 11.21.3 | Verified (tests ran) |
 | Git | 2.56.1 | Verified |
 | GitHub CLI `gh` | 2.106.0 | Verified: logged in as `ggmbrinde-stack`; Git uses it for GitHub logins (`gh auth setup-git`). Use it for branches, tags, releases, PRs and workflow runs. The repository is **public**. |
-| RTK | 1.3.0 (WinGet) | Present on `PATH`; no Claude Code hook configured |
+| RTK | 1.3.0 (WinGet) | Verified 2026-12-03: project hook `rtk hook claude` (PreToolUse, matcher `Bash`) in `.claude/settings.local.json` (this PC only, ignored by Git). It rewrites Bash tool commands (e.g. `git status` → `rtk git status`), not PowerShell ones. Savings: `rtk gain`. |
+| Ponytail | 5.3.3 (plugin `ponytail@ponytail`, MIT) | Installed by the user 2026-12-03 for this folder only (`enabledPlugins` in `.claude/settings.local.json`); not yet seen running in a session. Default level `full` (recommended here; `ultra` also pushes back on the request itself, which fights Command Center briefs). Hooks are local Node scripts (session start, subagent start, prompt submit); no network unless a webhook is configured. Modes: `/ponytail lite|full|ultra|off`. |
 | Windows `tar` | `C:\Windows\System32\tar.exe` | Needed by `test-updater.cjs` and `test-commit-publish.cjs`; run them from PowerShell. Git Bash's GNU `tar` fails on `C:` paths. |
 | Adobe Illustrator | 2026 30.8.2, 2027 31.0.0 (reported 2026-12-02) | Not exercised by agents |
 

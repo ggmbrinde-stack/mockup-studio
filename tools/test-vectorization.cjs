@@ -30,6 +30,7 @@ function host(selection) {
     itemBox: (it) => it.box,
     unionBounds: (boxes) => boxes[0], fitArtboard: () => true,
     exportResolution: () => ({ resolution: 72, pixels: 100 }),
+    exportPng: (doc, file) => { doc.exportFile(file); return file.exists ? '' : 'PNG missing'; },
     MAX_INPUT_BYTES: 1000000, ensureBridgeFolder() {}, getBridgeFolderPath: () => 'C:/test',
   };
   function File(name) {
@@ -255,3 +256,82 @@ for (const warm of [false, true]) {
   assert.deepEqual(reads, [256], 'active placement must inspect only the SVG header');
   console.log('ok actual host load order keeps bounded SVG preflight');
 }
+// Download capture through a fake CDP session: real runJob, no browser or network.
+(async () => {
+  const os = require('node:os');
+  const { EventEmitter } = require('node:events');
+  const { runJob, downloadHandler, DOWNLOAD_PATTERN } = require(path.join(root, 'agent/vectorizer/job.js'));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-download-'));
+  const png = path.join(temp, 'in.png');
+  fs.writeFileSync(png, 'png');
+  const DOWNLOAD = 'https://vectorizer.ai/images/abc123/download?format=svg';
+  const paused = (code, headers, extra) => Object.assign({ requestId: 'r1', resourceType: 'Document', request: { url: DOWNLOAD }, responseStatusCode: code, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) }, extra);
+
+  function fakeRun(ev, body) {
+    const client = new EventEmitter();
+    client.calls = [];
+    client.send = async (method) => { client.calls.push(method); return method === 'Fetch.getResponseBody' ? body : {}; };
+    client.detach = () => {};
+    let url = 'about:blank';
+    const page = {
+      target: () => ({ createCDPSession: async () => client }),
+      on() {}, removeListener() {}, removeAllListeners() {}, screenshot: async () => {},
+      goto: async (u) => { url = u; }, url: () => url,
+      waitForSelector: async () => {}, $: async () => ({ uploadFile: async () => {} }),
+      // The progress wait resolves; the login watcher only fires if the page really moved.
+      waitForFunction: (fn) => String(fn).includes('App-Progress-Dialog') ? Promise.resolve() : new Promise(() => {}),
+      evaluate: async (fn) => {
+        const src = String(fn);
+        if (src.includes('megapixel')) return true;
+        if (src.includes('TASK ERROR')) return false;
+        if (src.includes('links[0]')) return '/images/abc123';
+        if (src.includes('btn.click()')) { setImmediate(() => client.emit('Fetch.requestPaused', ev)); return undefined; }
+        return { ready: true, href: url };
+      },
+    };
+    const statusPath = path.join(temp, 'agent-status-' + Math.random().toString(36).slice(2) + '.json');
+    return runJob({ png, out: path.join(temp, 'out'), profile: temp, statusPath, work: path.join(temp, 'none'), browser: {}, page })
+      .then(result => ({ result, calls: client.calls, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')) }));
+  }
+
+  try {
+    const login = await fakeRun(paused(303, { Location: '/pricing', 'Content-Type': 'text/html' }));
+    assert.equal(login.result.state, 'loginRequired', JSON.stringify(login.result));
+    assert.equal(login.status.state, 'loginRequired');
+    assert(login.calls.includes('Fetch.continueRequest'), 'the original 303 must be passed on');
+    assert(!login.calls.includes('Fetch.fulfillRequest'), 'a signed-out bounce must never be faked as a 200');
+    console.log('ok download 303 to /pricing ends as loginRequired and is never fulfilled');
+
+    const html = await fakeRun(paused(200, { 'Content-Type': 'text/html; charset=utf-8' }), { body: '<!doctype html><html></html>', base64Encoded: false });
+    assert.equal(html.result.state, 'error');
+    assert.equal(html.result.message, 'The site returned no SVG (HTTP 200, text/html; charset=utf-8).');
+    assert(html.calls.includes('Fetch.continueRequest') && !html.calls.includes('Fetch.fulfillRequest'));
+    const empty = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: '', base64Encoded: false });
+    assert.match(empty.result.message, /no SVG \(HTTP 200, image\/svg\+xml\)/);
+    console.log('ok download 200 HTML or empty body reports "no SVG" and passes the response on');
+
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>';
+    const good = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: Buffer.from(svg).toString('base64'), base64Encoded: true });
+    assert.equal(good.result.state, 'done', JSON.stringify(good.result));
+    assert.equal(fs.readFileSync(good.result.svgPath, 'utf8'), svg);
+    assert(good.calls.includes('Fetch.fulfillRequest'));
+    console.log('ok download 200 SVG is written and the run is done');
+
+    // CDP urlPattern: * matches any run of characters, ? one character.
+    const glob = (pattern, url) => new RegExp('^' + pattern.split('*').map(part => part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\?/g, '.')).join('.*') + '$').test(url);
+    assert(glob(DOWNLOAD_PATTERN, DOWNLOAD));
+    for (const icon of ['https://vectorizer.ai/static/images/download.svg', 'https://vectorizer.ai/assets/icons/download-icon.png', 'https://cdn.vectorizer.ai/images/x/download.svg']) {
+      assert(!glob(DOWNLOAD_PATTERN, icon), 'icon matched the download pattern: ' + icon);
+    }
+    const settled = [];
+    const calls = [];
+    const handler = downloadHandler({ send: async (m) => { calls.push(m); return {}; } }, path.join(temp, 'x.svg'), r => settled.push(r));
+    await handler(paused(200, { 'Content-Type': 'image/svg+xml' }, { resourceType: 'Image', request: { url: 'https://vectorizer.ai/images/icons/download.svg' } }));
+    await handler(paused(302, { Location: 'https://vectorizer.ai/images/abc123/download?signed=1' }));
+    assert.deepEqual(settled, [], 'an image or a non-login redirect must not end the wait');
+    assert.deepEqual(calls, ['Fetch.continueRequest', 'Fetch.continueRequest']);
+    console.log('ok download pattern skips the site icon and other redirects keep waiting');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+})().catch((e) => { console.error(e); process.exit(1); });

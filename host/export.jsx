@@ -73,13 +73,10 @@ VB.exportSelection = function (pngLongSide, outPath, pixelLimit) {
     if (!tempUnion || !(tempUnion.width > 0.01) || !(tempUnion.height > 0.01)) tempUnion = union;
     if (!VB.fitArtboard(tempDoc, tempUnion)) return VB.toJSON({ ok: false, error: "artboardFailed" });
 
-    var exportOpts = new ExportOptionsPNG24();
-    exportOpts.antiAliasing = true; exportOpts.transparency = true; exportOpts.artBoardClipping = true;
     // Same pixel budget as the batch export: never hand vectorizer.ai more than it accepts.
     var fit = VB.exportResolution(pngLongSide, tempUnion.width, tempUnion.height, pixelLimit);
-    exportOpts.resolution = fit.resolution;
-    tempDoc.exportFile(pngFile, ExportType.PNG24, exportOpts);
-    if (!pngFile.exists || pngFile.length < 10) return VB.toJSON({ ok: false, error: "exportFailed" });
+    var pngErr = VB.exportPng(tempDoc, pngFile, fit);
+    if (pngErr) { VB.log("exportSelection export failed: " + pngErr); return VB.toJSON({ ok: false, error: "exportFailed" }); }
     VB.log("exportSelection resolution=" + fit.resolution + " px=" + fit.pixels + (fit.capped ? " (capped)" : ""));
 
     VB._originalItems = sel;

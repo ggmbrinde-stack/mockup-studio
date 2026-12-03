@@ -10,8 +10,7 @@ Shared entry point for every coding agent (Claude Code, Codex, OpenCode). Claude
 `HANDOFF.md` (current state, open decisions), `docs/REFERENCE.md` (all test commands, CEP sync, file map,
 Notion links, known risks), `ARCHITECTURE.md` (layer detail), `SKILLS.md` (tools), `DESIGN.md` (UI).
 
-**Language:** English for all docs, handoffs, reports, commit messages and code comments. Panel UI
-strings stay bilingual (EN + PT) through `modern-ui/src/locales/`.
+**Language:** English for docs, handoffs, reports, commits and comments; panel UI strings stay EN + PT.
 
 ## Purpose
 
@@ -118,23 +117,23 @@ panel. Panel code (TypeScript, CEP Chromium) and agent code (Node) are not ES3-l
 One main session, the **Command Center**, talks to the user. It handles small tasks itself, splits
 bigger work into task briefs, hands them to specialists, checks the results and reports once.
 
-**Specialists run as separate sessions by default** (decided 2026-12-03). The Command Center starts one
-per task, in this checkout, with a brief that tells it to follow its role file in `.claude/agents/`
-(`coder.md`, `installer.md`, `reviewer.md`), and checks its report; the user can chat with it directly.
-Name sessions `Mockup Studio · <Role>` (Command Center, Coding, Installer, Reviewer). Quick jobs nobody
-needs to talk to may run as subagents. UI/UX work will get its own chat later; not part of this setup.
+**Specialists are standing sessions** (decided 2026-12-03) in this checkout, filed in the sidebar section
+`Mockup_Studio` and named `Mockup Studio · <Role>`. Each follows its role file in `.claude/agents/`
+(`coder.md`, `installer.md`, `reviewer.md`) and waits idle. The Command Center sends it a brief
+(`SendMessage` with `notify_when_idle`) and checks its report; the user can chat with it directly. Quick
+jobs nobody needs to talk to may run as subagents. UI/UX gets its own chat later; not in this setup.
 
-| Session | Model | Effort |
+| Session (`Mockup Studio · …`) | Model | Effort |
 |---|---|---|
-| Command Center (the only persistent session) | Opus 5.5 | medium |
-| Coding, routine (tests, scripts, small fixes; QA 1-2) | Sonnet 5.5 | medium |
-| Coding, critical (`host/`, `agent/`, placement, batch; QA 3) | Opus 5.5 | high |
+| Command Center | Opus 5.5 | medium |
+| Coding (tests, scripts, small fixes; QA 1-2) | Sonnet 5.5 | medium |
+| Complex Coding (`host/`, `agent/`, placement, batch; QA 3) | Opus 5.5 | high |
 | Installer | Opus 5.5 | high |
 | Reviewer (QA 2-3 only) | Opus 5.5 | medium |
 
-**Token budget:** small fixes stay in the Command Center; one specialist session at a time; briefs give
-file paths and done-when, never pasted code or transcripts; archive a specialist session when its task
-is done; when the Command Center gets long, run `/handoff` and start a fresh one.
+**Token budget:** small fixes stay in the Command Center; one specialist works at a time; briefs give
+file paths and done-when, never pasted code or transcripts; when any session gets long, archive it and
+start a fresh one with the same name and model (the Command Center runs `/handoff` first).
 
 | Role | Owns (may edit) | Does not |
 |---|---|---|
@@ -193,7 +192,8 @@ Report with: **Verified** (required checks passed), **Partially verified** (name
 Illustrator restart before they count as verified. Not runnable from an agent session: a real
 Illustrator run, a signed-in vectorizer.ai run, a paid Magnific call, a GitHub Actions run. Say so
 instead of implying they passed. Run commands from the repository root; every `tools/test-*.cjs`
-suite, the CEP sync snippet and the reload rules are in `docs/REFERENCE.md`.
+suite, the CEP sync snippet and the reload rules are in `docs/REFERENCE.md`. Run `git` through the
+Bash tool, where the RTK hook compresses its output (PowerShell and `node`/`npm` runs are not rewritten).
 
 Git, the files and the checks win over any document, including this one. Notion holds decisions and
 background: read-only unless asked, load the `notion-workspace` skill first (links in `docs/REFERENCE.md`).

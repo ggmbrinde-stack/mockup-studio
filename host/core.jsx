@@ -308,6 +308,9 @@ VB.unionBounds = function (bounds) {
 VB.MAX_INPUT_PIXELS = 2097252;
 VB.SITE_HARD_MAX_PIXELS = 3145728;
 VB.MAX_INPUT_BYTES = 28 * 1024 * 1024;
+/* ExportOptionsPNG24 has no resolution: Illustrator only honours horizontalScale /
+   verticalScale, in percent of 1 px per point, at most 776.19. */
+VB.PNG_MAX_SCALE = 776.19;
 
 /* Resolution (dpi) for an artboard of widthPts x heightPts, for a requested
    long-side size in pixels (0 = one pixel per point, i.e. "original").
@@ -317,30 +320,34 @@ VB.exportResolution = function (size, widthPts, heightPts, pixelLimit) {
   var w = Number(widthPts);
   var h = Number(heightPts);
   if (!isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) {
-    return { resolution: 72, pixels: 0, capped: false, requestedDpi: 72 };
+    return { resolution: 72, scale: 100, pixels: 0, capped: false, requestedDpi: 72 };
   }
   var longPts = Math.max(w, h);
   var requested = Number(size);
   var targetLong = (requested === 0 || !isFinite(requested) || requested <= 0) ? longPts : requested;
   var pxPerPt = targetLong / longPts;
-  var dpiCeiling = 2400 / 72;
+  var dpiCeiling = VB.PNG_MAX_SCALE / 100; // PNG24 export cannot scale past this (~558 dpi)
   if (pxPerPt > dpiCeiling) pxPerPt = dpiCeiling;
   var requestedDpi = Math.floor(pxPerPt * 72);
   var limit = Number(pixelLimit);
   if (!isFinite(limit) || limit < 100000 || limit > 6000000) limit = VB.MAX_INPUT_PIXELS;
-  var byPixels = Math.sqrt(limit / (w * h));
+  // Largest p with ceil(w*p) * ceil(h*p) <= limit: solves (w*p + 1) * (h*p + 1) = limit.
+  var byPixels = (Math.sqrt((w + h) * (w + h) - 4 * w * h * (1 - limit)) - (w + h)) / (2 * w * h);
   var capped = false;
   if (pxPerPt > byPixels) { pxPerPt = byPixels; capped = true; }
-  var resolution = Math.floor(pxPerPt * 72);
-  if (!isFinite(resolution) || resolution < 1) resolution = 1;
-  var pixels = Math.round(w * resolution / 72) * Math.round(h * resolution / 72);
-  return {
-    resolution: resolution,
-    pixels: pixels,
-    megapixels: Math.round((pixels / 1000000) * 100) / 100,
-    capped: capped,
-    requestedDpi: requestedDpi
-  };
+  // The scale comes from pxPerPt, not whole dpi, so large artboards keep their pixel budget.
+  var scale = Math.floor(pxPerPt * 1000000) / 10000;
+  if (!isFinite(scale) || scale < 0.01) scale = 0.01;
+  return VB.fitPixels({ scale: scale, widthPts: w, heightPts: h, capped: capped, requestedDpi: requestedDpi });
+};
+
+/* Fill fit.resolution (whole dpi, for logs), pixels and megapixels from fit.scale. */
+VB.fitPixels = function (fit) {
+  var p = fit.scale / 100;
+  fit.resolution = Math.max(1, Math.floor(p * 72));
+  fit.pixels = Math.ceil(fit.widthPts * p) * Math.ceil(fit.heightPts * p);
+  fit.megapixels = Math.round((fit.pixels / 1000000) * 100) / 100;
+  return fit;
 };
 
 /* Fit a temporary document's artboard to a rect (no padding).
@@ -361,6 +368,44 @@ VB.fitArtboard = function (doc, rect) {
     VB.log("fitArtboard error: " + e);
     return false;
   }
+};
+
+/* Export doc as a transparent PNG24 at fit.scale (percent), shrinking it while the
+   file is over VB.MAX_INPUT_BYTES. Returns "" on success, otherwise why there is no
+   usable file. exportFile writes nothing, and throws nothing, when doc is not the
+   active document, so activation is re-asserted and a missing file is retried once. */
+VB.exportPng = function (doc, file, fit) {
+  var opts = new ExportOptionsPNG24();
+  opts.antiAliasing = true;
+  opts.transparency = true;
+  opts.artBoardClipping = true;
+  var scale = 100;
+  function activeName() { try { return String(app.activeDocument.name); } catch (e) { return "?"; } }
+  function write() {
+    scale = Math.min(VB.PNG_MAX_SCALE, fit.scale);
+    opts.horizontalScale = scale;
+    opts.verticalScale = scale;
+    try { if (file.exists) file.remove(); } catch (rmE) { }
+    try { app.activeDocument = doc; } catch (actE) { VB.log("exportPng activate error: " + actE); }
+    doc.exportFile(file, ExportType.PNG24, opts);
+    if (file.exists && file.length >= 10) return;
+    VB.log("exportPng: no PNG written (active=" + activeName() + "), retrying once");
+    try { app.activeDocument = doc; } catch (actE2) { }
+    if ($.sleep) $.sleep(150);
+    doc.exportFile(file, ExportType.PNG24, opts);
+  }
+  write();
+  var guard = 0;
+  // A 2 MP PNG can still be large if it is noisy; vectorizer.ai's limit is 30 MB.
+  while (file.exists && file.length > VB.MAX_INPUT_BYTES && fit.resolution > 8 && guard < 3) {
+    guard++;
+    fit.scale = Math.max(800 / 72, Math.floor(fit.scale * 70) / 100);
+    VB.fitPixels(fit);
+    write();
+  }
+  if (file.exists && file.length >= 10) return "";
+  return "PNG " + (file.exists ? "too short (" + file.length + " bytes)" : "missing") +
+    " (scale=" + Math.round(scale * 100) / 100 + "%, active=" + activeName() + ")";
 };
 
 /* List recent SVG files in agent-downloads (for panel history). */
