@@ -5,9 +5,12 @@
 
    IPC: HTTP on 127.0.0.1, port written to <work>/agent-daemon.json.
    Endpoints:
-     GET  /health  -> { ok, pid, busy, active, workers, browserPid, profile, state }
+     GET  /health  -> { ok, pid, busy, active, workers, browserPid, profile, state, fingerprint, stale }
      POST /run     -> runs one vectorize job (JSON body = run args), returns status JSON
-                      503 when all workers are busy (caller may retry/fallback)
+                      503 when all workers are busy (caller may retry/fallback), or
+                      503 { stale: true } once the agent code on disk no longer matches
+                      the fingerprint taken at startup (daemon/ctl.js or run.js restart it)
+     POST /signin-check -> { state: signedIn|signedOut|unknown, reason } on a pooled page
      POST /stop    -> stops daemon and browser
 
    Notes:
@@ -21,6 +24,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { SITE, UA, writeStatus, parseArgs, launch, sanitizeProfile } = require('../core/lib');
 const { runJob, makeRunError } = require('../vectorizer/job');
+const { codeFingerprint } = require('./fingerprint');
 
 // One stray rejection must never take the warm daemon (and every parallel job) down.
 process.on('unhandledRejection', (e) => {
@@ -91,6 +95,9 @@ async function main() {
     }
   }
 
+  const fingerprint = codeFingerprint();
+  let stale = false;
+  let port = 0;
   let browser = null;
   let active = 0;
   let idleTimer = null;
@@ -120,11 +127,21 @@ async function main() {
         time: Date.now(),
         pid: process.pid,
         browserPid: browser && browser.process ? browser.process().pid : null,
-        port, profile, workers: maxWorkers, state: 'ready', token
+        port, profile, workers: maxWorkers, state: 'ready', token, fingerprint, stale
       }), 'utf8');
       fs.renameSync(tmp, infoPath);
     } catch (e) {}
   };
+
+  // Once stale, stays stale: refuse new work and flag it in agent-daemon.json for the host.
+  function checkStale() {
+    if (!stale && codeFingerprint() !== fingerprint) {
+      stale = true;
+      console.log('Warm Chrome code updated on disk; refusing new runs until restarted.');
+      if (port) writeInfo(port);
+    }
+    return stale;
+  }
 
   sanitizeProfile(profile);
   fs.mkdirSync(work, { recursive: true });
@@ -172,13 +189,34 @@ async function main() {
       const url = (req.url || '').split('?')[0];
       if (req.method === 'OPTIONS') return send(res, 204, { ok: true });
       if (req.method === 'GET' && url === '/health') {
-        return send(res, 200, { ok: true, pid: process.pid, browserPid: browser && browser.process ? browser.process().pid : null, active, busy: active, workers: maxWorkers, profile, state: 'ready' });
+        return send(res, 200, { ok: true, pid: process.pid, browserPid: browser && browser.process ? browser.process().pid : null, active, busy: active, workers: maxWorkers, profile, state: 'ready', fingerprint, stale: checkStale() });
       }
       if (req.method === 'POST' && url === '/stop') {
         send(res, 200, { ok: true, stopping: true });
         return shutdown('stop');
       }
+      if (req.method === 'POST' && url === '/signin-check') {
+        if (!authorized(req, null)) return send(res, 401, { ok: false, error: 'missing or wrong daemon token' });
+        if (checkStale()) return send(res, 503, { state: 'unknown', reason: 'Warm Chrome is restarting: code updated', stale: true });
+        if (active >= maxWorkers) return send(res, 503, { state: 'unknown', reason: 'Warm Chrome is busy' });
+        active++;
+        if (idleTimer) { try { clearTimeout(idleTimer); } catch (e) {} idleTimer = null; }
+        let page = null;
+        try {
+          // Required here, not at the top: a missing or broken file must not stop /run.
+          const { checkSignIn } = require('../signin-check');
+          page = await acquirePage();
+          return send(res, 200, await checkSignIn(page));
+        } catch (e) {
+          return send(res, 200, { state: 'unknown', reason: e && e.message ? e.message : String(e) });
+        } finally {
+          active--;
+          if (page) releasePage(page).catch(() => {});
+          bumpIdle();
+        }
+      }
       if (req.method === 'POST' && url === '/run') {
+        if (checkStale()) return send(res, 503, Object.assign(makeRunError('Warm Chrome is restarting: code updated'), { stale: true }));
         if (active >= maxWorkers) return send(res, 503, makeRunError('daemon busy'));
         // Reserve the slot BEFORE awaiting the body. Two items starting together both
         // passed this check when it sat after the await, so a 2-worker daemon could run
@@ -228,7 +266,7 @@ async function main() {
     server.listen(0, '127.0.0.1', () => resolve());
     server.on('error', reject);
   });
-  const port = server.address().port;
+  port = server.address().port;
   writeInfo(port);
   bumpIdle();
 
@@ -236,6 +274,8 @@ async function main() {
   // so keep refreshing it while we are alive (it used to be written once at startup).
   const heartbeat = setInterval(() => { if (!stopping) writeInfo(port); }, 60000);
   try { if (heartbeat.unref) heartbeat.unref(); } catch (e) {}
+  const codeWatch = setInterval(() => { if (!stopping) checkStale(); }, 5000);
+  try { if (codeWatch.unref) codeWatch.unref(); } catch (e) {}
 }
 
 /* daemon/ctl.js runs this file directly, so main() starts only when this is the

@@ -9,6 +9,7 @@ const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
 const { parseArgs } = require('../core/lib');
+const { isStale } = require('./fingerprint');
 
 function infoPathFor(args) {
   if (args.info) return args.info;
@@ -128,12 +129,17 @@ async function main() {
     let workers = parseInt(args.workers, 10);
     if (!isFinite(workers) || workers < 1) workers = 1;
     if (workers > 4) workers = 4;
+    let restarted = '';
     if (info && info.port) {
       try {
         const h = await reqJson('GET', info.port, '/health', 1500);
         if (h && h.ok) {
           const cur = parseInt(h.workers || info.workers || 1, 10);
-          if (cur === workers) { console.log(JSON.stringify(h)); return; }
+          // A daemon started before an update runs old code: restart it, but never mid-run.
+          const codeStale = isStale(h);
+          if (cur === workers && !codeStale) { console.log(JSON.stringify(h)); return; }
+          if (codeStale && Number(h.active) > 0) { console.log(JSON.stringify({ ok: false, state: 'stale-busy', active: h.active })); process.exitCode = 1; return; }
+          if (codeStale) restarted = 'Warm Chrome restarted: code updated';
           markStopping(ip, info);
           try { await reqJson('POST', info.port, '/stop', 2000); } catch (e) { }
           if (!(await waitForExit(info, 12000))) {
@@ -163,7 +169,7 @@ async function main() {
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 200));
       const ni = readInfo(ip);
-      if (ni && ni.port && ni.pid === child.pid) { console.log(JSON.stringify({ ok: true, state: 'starting', port: ni.port, pid: ni.pid, workers: ni.workers || workers })); return; }
+      if (ni && ni.port && ni.pid === child.pid) { console.log(JSON.stringify(Object.assign({ ok: true, state: 'starting', port: ni.port, pid: ni.pid, workers: ni.workers || workers }, restarted ? { message: restarted } : {}))); return; }
     }
     if (!alive(child.pid)) removeIfSame(ip, { pid: child.pid, token: undefined });
     console.log(JSON.stringify({ ok: false, state: 'start-timeout', pid: child.pid, profileBusy: alive(child.pid) }));

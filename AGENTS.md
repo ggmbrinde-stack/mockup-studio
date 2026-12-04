@@ -25,12 +25,10 @@ Current release: **3.0.7**. `CSXS/manifest.xml` (bundle and both extensions), `m
 
 ## Paths
 
-- **Repository:** `C:\Users\User\Videos\GGM\repos\mockup-studio\`, remote
-  `https://github.com/ggmbrinde-stack/mockup-studio.git`.
-- **Branches:** `experimental` is the everyday branch. `main` holds tested releases only: merge
-  `experimental` into `main` and tag the version (`3.0.7` style, no `v`) only when a release is approved.
-  Extra short-lived branches only when two sessions must work in parallel. The commit-build workflows
-  still target a nonexistent `develop`, so pushes start no CI; retargeting is an approved Installer task.
+- **Repository:** `C:\Users\User\Videos\GGM\repos\mockup-studio\`, remote `ggmbrinde-stack/mockup-studio`.
+- **Branches:** `experimental` is the everyday branch. `main` holds tested releases only (tags like
+  `3.0.7`, no `v`) and is all colleagues get; merges, tags and releases belong to the Release session.
+  The commit-build workflows target a nonexistent `develop`, so pushes start no CI (Installer task).
 - **Installed CEP copy:** `%APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge\`
 - **Runtime/user data (never in Git):** `%USERPROFILE%\Documents\VectorizerBridge\` (downloads, status
   and daemon files, logs, debug, browser profile, backups, Magnific results, bug reports).
@@ -119,7 +117,7 @@ bigger work into task briefs, hands them to specialists, checks the results and 
 
 **Specialists are standing sessions** (decided 2026-12-03) in this checkout, filed in the sidebar section
 `Mockup_Studio` and named `Mockup Studio · <Role>`. Each follows its role file in `.claude/agents/`
-(`coder.md`, `installer.md`, `reviewer.md`) and waits idle. The Command Center sends it a brief
+(`coder.md`, `installer.md`, `reviewer.md`, `release.md`) and waits idle. The Command Center sends it a brief
 (`SendMessage` with `notify_when_idle`) and checks its report; the user can chat with it directly. Quick
 jobs nobody needs to talk to may run as subagents. UI/UX gets its own chat later; not in this setup.
 
@@ -130,6 +128,7 @@ jobs nobody needs to talk to may run as subagents. UI/UX gets its own chat later
 | Complex Coding (`host/`, `agent/`, placement, batch; QA 3) | Opus 5.5 | high |
 | Installer | Opus 5.5 | high |
 | Reviewer (QA 2-3 only) | Opus 5.5 | medium |
+| Release (`main`, tags, GitHub releases; release days only) | Opus 5.5 | medium |
 
 **Token budget:** small fixes stay in the Command Center; one specialist works at a time; briefs give
 file paths and done-when, never pasted code or transcripts; when any session gets long, archive it and
@@ -137,10 +136,11 @@ start a fresh one with the same name and model (the Command Center runs `/handof
 
 | Role | Owns (may edit) | Does not |
 |---|---|---|
-| **Command Center** | All Markdown docs (`*.md`, `docs/`), `.claude/`, `.gitignore`; the release version bump in `CSXS/manifest.xml` and `modern-ui/package.json`; Git, with user approval | Large code changes when a specialist fits |
+| **Command Center** | All Markdown docs (`*.md`, `docs/`), `.claude/`, `.gitignore`; commits and pushes on `experimental`, with user approval | Large code changes when a specialist fits; `main`, tags, releases |
 | **Coding** (`coder`) | `modern-ui/**` except `dist/` output (includes `src/`, `scripts/`, `public/`, configs), `host/**`, `agent/**` except the Installer files below, legacy `index.html`, `js/`, `css/`, `modules/`; tests `tools/verify-*.cjs`, `test-vectorization`, `test-daemon-cancel`, `test-magnific`, `test-bug-reports`, `test-sign-in-launcher`, `test-update-display` | Installer files, Git, publishing |
 | **Installer** (`installer`) | `install.ps1`, `uninstall.ps1`, `Install-Mockup-Studio.cmd`, `tools/build-installer-cmd.ps1`, `tools/installer-*`, `tools/setup-menu.ps1`, `tools/backup-manifest.cjs`, `tools/make-release-zip.cjs`, `tools/publish-commit-builds.cjs`, `tools/HiddenLauncher.cs`, `agent/hidden-launcher.exe`, the updater engine `agent/update*.js` and `agent/update*.ps1`, `.github/workflows/*`; tests `test-installer`, `test-installer-menu`, `test-maintenance`, `test-updater`, `test-commit-publish`; syncing the installed CEP copy | Product code, Git, publishing |
 | **Reviewer** (`reviewer`) | Nothing (read-only by instruction; it still has a shell) | Edits, Git writes |
+| **Release** (`release`) | Merging into `main`, tags, GitHub releases, repo settings (each with the user's yes); at release time the version bump in `CSXS/manifest.xml`, `modern-ui/package.json` and the version lines in `CHANGELOG.md`, `README.md`, `ARCHITECTURE.md`. Colleagues only ever get `main` | Product code, builds, installer and workflow files |
 
 The updater is split: Installer owns the engine (`agent/update*`); Coding owns its panel UI
 (`UpdatesPanel.tsx`, `UpdateBanner.tsx`, `lib/update-check-display.ts`) and the host bridge in

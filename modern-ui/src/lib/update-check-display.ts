@@ -13,6 +13,14 @@ export function isTargetInstalled(target: { channel: string; version: string; co
     : target.version === installedVersion && !installedCommit;
 }
 
+/* True when a stable target is older than the installed build: the updater never applies it. */
+export function isOlderStableTarget(target: { version: string } | undefined, channel: string, installedVersion: string): boolean {
+  if (!target || channel === "commits") return false;
+  const a = String(target.version).split(".").map(Number), b = String(installedVersion).split(".").map(Number);
+  for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) < (b[i] || 0); }
+  return false;
+}
+
 export function updateRunStatus(result: any, text: (key: string, version?: string) => string): string {
   switch (result.state) {
     case "downloading": return text("updateDownloading");

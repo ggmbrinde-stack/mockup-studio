@@ -10,6 +10,8 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const cp = require('child_process');
+const { isStale } = require('./daemon/fingerprint');
 
 function parseArgs(argv) {
   const out = {};
@@ -120,7 +122,86 @@ async function waitForDaemonHealth(info, timeoutMs) {
   }
 }
 
-async function tryDaemon(args) {
+const CTL = path.join(__dirname, 'daemon', 'ctl.js');
+function startDaemon(work, profile, workers) {
+  // ctl start waits until the new daemon publishes its port, or reports why it could not.
+  cp.spawnSync(process.execPath, [CTL, 'start', '--work', work, '--profile', profile, '--workers', String(workers)], { windowsHide: true, timeout: 90000 });
+}
+function readRecord(p) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return null; } }
+/* One restarter per profile. A lock is free again when its run.js died, or when it is older
+   than a whole restart may take (an empty or partial file, a reused pid). */
+function takeLock(lock, maxAgeMs, retry = true) {
+  try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); return true; }
+  catch (e) {
+    if (e.code !== 'EEXIST' || !retry) return false;
+    const pid = parseInt((() => { try { return fs.readFileSync(lock, 'utf8'); } catch (e2) { return ''; } })(), 10);
+    let age = 0;
+    try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch (e4) { }
+    if ((pid > 0 && !daemonProcessAlive({ pid })) || age > maxAgeMs) { try { fs.unlinkSync(lock); } catch (e3) { } return takeLock(lock, maxAgeMs, false); }
+    return false;
+  }
+}
+const sleep = ms => new Promise(res => setTimeout(res, ms));
+function waitingForRestart(args) {
+  writeStatus(args.status, { state: 'launching', message: 'Waiting for Warm Chrome to restart (code updated)...', time: Date.now() });
+  return sleep(900);
+}
+
+// Wait until the old daemon's runs finish, then stop it through daemon-ctl (never taskkill).
+async function drainAndStop(args, info, infoPath, work, deadline) {
+  const result = path.join(work, 'daemon-stop-' + process.pid + '.json');
+  while (Date.now() < deadline) {
+    // Someone else (another run.js, the panel, an update) is already stopping or replaced it.
+    const cur = readRecord(infoPath);
+    if (!cur || cur.state === 'stopping' || cur.pid !== info.pid || cur.token !== info.token) return null;
+    const h = await waitForDaemonHealth(info, 3000);
+    if (!h) {
+      if (info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
+      return { state: 'error', message: 'Warm Chrome is not answering but may still own this profile. Stop it and retry.' };
+    }
+    if (!(Number(h.active) > 0)) {
+      cp.spawnSync(process.execPath, [CTL, 'stop', '--work', work, '--result', result], { windowsHide: true, timeout: 30000 });
+      let r = null;
+      try { r = JSON.parse(fs.readFileSync(result, 'utf8')); } catch (e) { }
+      try { fs.unlinkSync(result); } catch (e) { }
+      if (r && r.ok) return null;
+      // profile-busy: a run slipped in between the probe and the stop; wait for it.
+      if (!r || r.state !== 'profile-busy') return { state: 'error', message: 'Warm Chrome runs old code and could not be stopped (' + (r ? r.state : 'no answer') + '). Stop it and retry.' };
+    }
+    await waitingForRestart(args);
+  }
+  return { state: 'error', message: 'Warm Chrome still runs old code and stayed busy. Wait, then retry.' };
+}
+
+/* A daemon started before an update runs old code. Never post to it and never fall back to
+   a one-shot Chrome on its profile: one caller (lock) drains, stops and restarts it through
+   daemon-ctl; every caller then posts its job to the fresh daemon through the normal path. */
+async function restartStaleDaemon(args, info, infoPath, work, timeoutMs, deps) {
+  if (args.staleRetry) return { state: 'error', message: 'Warm Chrome still runs old code after a restart. Stop it and retry.' };
+  const deadline = Date.now() + timeoutMs;
+  const lock = path.join(work, 'agent-daemon-restart.lock');
+  while (!takeLock(lock, timeoutMs)) {
+    if (Date.now() > deadline) return { state: 'error', message: 'Warm Chrome restart did not finish. Wait, then retry.' };
+    await waitingForRestart(args);
+  }
+  let failure = null;
+  try {
+    const cur = readRecord(infoPath);
+    const same = !!cur && cur.pid === info.pid && cur.token === info.token;
+    if (same) failure = await drainAndStop(args, info, infoPath, work, deadline);
+    // Another caller restarted it already when the record changed; start only if needed.
+    if (!failure && (same || !cur)) await (deps.startDaemon || startDaemon)(work, args.profile, info.workers || 1);
+  } finally {
+    try { fs.unlinkSync(lock); } catch (e) { }
+  }
+  if (failure) return failure;
+  const until = Date.now() + 60000;
+  // Wait while a daemon is starting or still stopping, so the retry sees the settled state.
+  for (let rec = readRecord(infoPath); rec && (!rec.port || rec.state === 'stopping') && rec.pid && daemonProcessAlive(rec) && Date.now() < until; rec = readRecord(infoPath)) await sleep(300);
+  return tryDaemon(Object.assign({}, args, { staleRetry: true }), deps);
+}
+
+async function tryDaemon(args, deps = {}) {
   const noDaemon = args['no-daemon'] || args.noDaemon;
   const work = args.work || (args.profile ? path.dirname(args.profile) : '');
   if (!work) return null;
@@ -151,12 +232,13 @@ async function tryDaemon(args) {
     if (info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
     return { state: 'error', message: 'Warm Chrome is not answering but may still own this profile. Stop it and retry.' };
   }
+  const jobTimeout = Math.max(60000, (parseInt(args.timeout, 10) || 300000) + 30000);
+  if (isStale(health)) return restartStaleDaemon(args, info, infoPath, work, jobTimeout, deps);
   const job = {
     png: args.png, out: args.out, profile: args.profile, status: args.status,
     timeout: parseInt(args.timeout, 10) || 300000, debug: args.debug || '', work,
     token: info.token || ''
   };
-  const jobTimeout = Math.max(60000, (parseInt(args.timeout, 10) || 300000) + 30000);
   const deadline = Date.now() + 120000; // wait for a slot
   while (Date.now() < deadline) {
     try {
@@ -164,6 +246,7 @@ async function tryDaemon(args) {
       const r = await httpJson('POST', info.port, '/run', job, 8000);
       // A restarted daemon may own the same profile. Recheck before any fallback.
       if (r && r.status === 401) return { state: 'error', message: 'Warm Chrome restarted during this run. Retry after it is ready.' };
+      if (r && r.body && r.body.stale) return restartStaleDaemon(args, info, infoPath, work, jobTimeout, deps);
       if (r && (r.status === 409 || r.status === 503)) {
         try { writeStatus(args.status, { state: 'launching', message: 'Waiting for a warm Chrome slot...', time: Date.now() }); } catch (e) {}
         await new Promise(res => setTimeout(res, 900));

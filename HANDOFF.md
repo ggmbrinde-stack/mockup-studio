@@ -78,6 +78,15 @@ remote bug reports, the Drime remote copy, PowerShell permission rules.
 - `dist/` is committed. The installer stays one `.cmd` file. Gemini stays disabled. No new packaging
   formats without approval.
 - Publishing stays disabled until deliberately enabled; never push `develop`, tag or release unasked.
+- **Installer/updater plan approved 2026-12-04** (`installer-updater-plan-2026-12-04.md`, session notes):
+  auto-detect + banner dialog + one-click Update (no silent install; the user-triggered contract stays);
+  hide the Commit builds channel except on the user's PC; keep the last 5 backups. Order: hide channel
+  (Coding) → CMD one-key install + Repair after Check (Installer) → PlayerDebugMode check (Installer) →
+  banner dialog + dated restore points (Coding) → backup retention (Installer). Starts after the Warm
+  Chrome commit.
+- **Colleagues get only `main`/stable builds** (decided 2026-12-03). An `experimental` CMD is for the
+  user's own PC. Path to colleagues: merge into `main`, bump the version, tag, publish a release
+  (each approved). Open: the panel's update channel selector still offers "commits" to everyone.
 - Work happens in this checkout (no git worktrees, see `AGENTS.md` Roles). Old checkout and recovery
   checkpoint are kept; no cleanup or deletion without approval.
 

@@ -21,12 +21,13 @@ function fixture(dir, version, sha = '', legacy = false) {
   write(dir, 'dist/assets/panel.js', 'panel for ' + (sha || version));
   for (const rel of updater.REQUIRED_FILES.filter(rel => rel !== 'dist/index.html')) write(dir, rel, rel);
   if (legacy) {
-    for (const rel of ['agent/hidden-launcher.exe', 'agent/update-request-lock.ps1', 'host/magnific.jsx', 'host/reports.jsx']) {
+    for (const rel of ['agent/hidden-launcher.exe', 'agent/update-request-lock.ps1', 'host/magnific.jsx', 'host/reports.jsx', 'agent/signin-check.js', 'agent/daemon/fingerprint.js']) {
       fs.unlinkSync(path.join(dir, rel));
     }
   } else {
     write(dir, 'host/agent.jsx', 'agent/hidden-launcher.exe');
     write(dir, 'agent/update.js', 'update-applier.ps1 update-request-lock.ps1');
+    write(dir, 'agent/daemon/server.js', "require('../signin-check'); require('./fingerprint')");
     write(dir, 'dist/assets/panel.js', '"/host/magnific.jsx"; "/host/reports.jsx"; "/host/watch.jsx";');
   }
   const dependencies = { demo: '1.0.0' };
@@ -76,6 +77,12 @@ try {
   fs.unlinkSync(path.join(src, 'agent/hidden-launcher.exe'));
   assert.throws(() => updater.validateStaged(src, selected), /missing agent\/hidden-launcher\.exe/);
   write(src, 'agent/hidden-launcher.exe', 'agent/hidden-launcher.exe');
+  fs.unlinkSync(path.join(src, 'agent/signin-check.js'));
+  assert.throws(() => updater.validateStaged(src, selected), /missing agent\/signin-check\.js/);
+  write(src, 'agent/signin-check.js', 'agent/signin-check.js');
+  fs.unlinkSync(path.join(src, 'agent/daemon/fingerprint.js'));
+  assert.throws(() => updater.validateStaged(src, selected), /missing agent\/daemon\/fingerprint\.js/);
+  write(src, 'agent/daemon/fingerprint.js', 'agent/daemon/fingerprint.js');
   console.log('ok staged manifest, commit, date, assets and required files');
 
   const zip = path.join(base, 'fixture.zip');
@@ -105,14 +112,85 @@ try {
   selectedRun = cli('commit:' + shaA, badCatalog);
   assert.notEqual(selectedRun.status, 0, 'incorrect published digest rejects archive');
   assert.equal(updater.installedIdentity(cliDest).version, '3.0.6');
+  // A one-shot run in flight refuses before the archive is read or dependencies are checked.
+  const jobStatus = path.join(cliWork, 'agent-status-test-0.json'), missingZip = path.join(base, 'not-downloaded.zip');
+  const deadPid = cp.spawnSync(process.execPath, ['-e', '']).pid;
+  fs.writeFileSync(jobStatus, JSON.stringify({ state: 'vectorizing', pid: process.pid, time: Date.now() }));
+  selectedRun = cli('commit:' + shaA, catalog, missingZip);
+  assert.notEqual(selectedRun.status, 0, 'busy one-shot run refuses the update');
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /Vectorizing is in progress/);
+  assert.equal(updater.installedIdentity(cliDest).version, '3.0.6');
+  assert.equal(fs.existsSync(path.join(cliWork, 'backups')), false);
+  // Stale, terminal or dead-process status files do not block: the dependency check is reached instead.
+  for (const job of [{ state: 'vectorizing', pid: process.pid, time: Date.now() - 31 * 60 * 1000 },
+    { state: 'done', pid: process.pid, time: Date.now() }, { state: 'uploading', pid: deadPid, time: Date.now() }]) {
+    fs.writeFileSync(jobStatus, JSON.stringify(job));
+    selectedRun = cli('commit:' + shaA);
+    assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /dependency mismatch/, 'not busy: ' + JSON.stringify(job));
+  }
+  // The host's pid-less pre-launch marker counts as busy for 15 s, then not.
+  fs.writeFileSync(jobStatus, JSON.stringify({ state: 'starting', time: Date.now() }));
+  selectedRun = cli('commit:' + shaA, catalog, missingZip);
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /Vectorizing is in progress/, 'fresh pid-less starting is busy');
+  fs.writeFileSync(jobStatus, JSON.stringify({ state: 'starting', time: Date.now() - 20000 }));
+  selectedRun = cli('commit:' + shaA);
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /dependency mismatch/, 'old pid-less starting is not busy');
+  fs.rmSync(jobStatus);
+  // The request status exists before the catalog is read, so the panel's 20 s no-status timeout cannot fire.
+  const preload = path.join(base, 'seen-status.cjs'), seen = path.join(base, 'seen-status.txt');
+  fs.writeFileSync(preload, `const fs = require('fs'), read = fs.readFileSync;
+fs.readFileSync = function (p, ...rest) {
+  if (String(p) === process.env.MS_CATALOG && !fs.existsSync(process.env.MS_SEEN))
+    fs.writeFileSync(process.env.MS_SEEN, fs.existsSync(process.env.MS_STATUS) ? read.call(fs, process.env.MS_STATUS, 'utf8') : 'missing');
+  return read.call(this, p, ...rest);
+};`);
+  fs.rmSync(cliStatus, { force: true });
+  cp.spawnSync(process.execPath, ['-r', preload, path.join(root, 'agent/update.js'), '--action','apply','--work',cliWork,'--install',cliDest,
+    '--status',cliStatus,'--channel','commits','--catalog',catalog,'--zip',zip,'--target','commit:' + shaA],
+    { encoding:'utf8', timeout: 90000, env: { ...process.env, LOCALAPPDATA: path.join(base, 'CliLocalData'), MS_CATALOG: catalog, MS_STATUS: cliStatus, MS_SEEN: seen } });
+  assert.equal(JSON.parse(fs.readFileSync(seen, 'utf8')).state, 'installing', 'status written right after the request lock');
   selectedRun = cli('commit:' + shaA);
   assert.notEqual(selectedRun.status, 0, 'incompatible retained dependencies are rejected');
   assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /dependency mismatch/);
   assert.equal(updater.installedIdentity(cliDest).version, '3.0.6');
   assert.equal(fs.existsSync(path.join(cliWork, 'backups')), false);
   write(cliDest, 'agent/node_modules/demo/package.json', '{"version":"1.0.0"}');
+  // Warm daemon: the installed ctl must stop it before any file changes; a failed stop changes nothing.
+  const marker = path.join(cliWork, 'agent-daemon.json'), ctlLog = path.join(base, 'ctl-calls.json');
+  fs.writeFileSync(marker, JSON.stringify({ pid: 1, port: 1 }));
+  write(cliDest, 'agent/daemon/ctl.js', 'process.exit(1)');
+  selectedRun = cli('commit:' + shaA);
+  assert.notEqual(selectedRun.status, 0, 'failed daemon stop refuses the update');
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /warm agent could not be stopped/);
+  assert.equal(updater.installedIdentity(cliDest).version, '3.0.6');
+  assert.equal(fs.existsSync(path.join(cliWork, 'backups')), false);
+  assert(fs.existsSync(marker), 'updater never deletes the daemon marker');
+  // A daemon reporting active jobs refuses before the archive is read.
+  write(cliDest, 'agent/daemon/ctl.js', `if (process.argv[2] === 'status') console.log(JSON.stringify({ ok: true, active: 1 })); else process.exitCode = 1;`);
+  selectedRun = cli('commit:' + shaA, catalog, missingZip);
+  assert.notEqual(selectedRun.status, 0, 'busy daemon refuses before any download');
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /Vectorizing is in progress/);
+  assert.equal(fs.existsSync(path.join(cliWork, 'backups')), false);
+  // A busy daemon (jobs in flight) makes ctl refuse via --result; the update refuses too.
+  write(cliDest, 'agent/daemon/ctl.js', `const a = process.argv, i = a.indexOf('--result');
+    if (i > 0) require('fs').writeFileSync(a[i + 1], JSON.stringify({ ok: false, state: 'profile-busy' })); process.exitCode = 1;`);
+  selectedRun = cli('commit:' + shaA);
+  assert.notEqual(selectedRun.status, 0, 'busy daemon refuses the update');
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /Vectorizing is in progress/);
+  assert.equal(updater.installedIdentity(cliDest).version, '3.0.6');
+  assert.equal(fs.existsSync(path.join(cliWork, 'backups')), false);
+  assert(fs.existsSync(marker), 'updater never deletes the daemon marker');
+  write(cliDest, 'agent/daemon/ctl.js', `require('fs').writeFileSync(${JSON.stringify(ctlLog)}, JSON.stringify({ args: process.argv.slice(2),
+    manifest: require('fs').readFileSync(${JSON.stringify(path.join(cliDest, 'CSXS/manifest.xml'))}, 'utf8') }));`);
   selectedRun = cli('commit:' + shaA);
   assert.equal(selectedRun.status, 0, selectedRun.stderr);
+  const ctlCall = JSON.parse(fs.readFileSync(ctlLog, 'utf8'));
+  assert.deepEqual(ctlCall.args.slice(0, 4), ['stop', '--work', cliWork, '--result']);
+  assert(ctlCall.args[4] && !fs.existsSync(ctlCall.args[4]), 'ctl result file is temporary and removed');
+  assert.match(ctlCall.manifest, /3\.0\.6/, 'daemon stopped before files were replaced');
+  assert(fs.existsSync(marker), 'updater never deletes the daemon marker');
+  assert(!/taskkill|process\.kill\((?![^,()]+,\s*0\))/.test(fs.readFileSync(path.join(root, 'agent/update.js'), 'utf8')), 'updater never kills a PID');
+  fs.rmSync(marker);
   assert.equal(updater.installedIdentity(cliDest).commit, shaA);
   assert.equal(JSON.parse(fs.readFileSync(cliStatus)).targetId, 'commit:' + shaA);
   const srcB = path.join(base, 'source-b'), zipB = path.join(base, 'fixture-b.zip');
@@ -179,9 +257,12 @@ try {
   const oldRelease = stable('3.0.6');
   oldRelease.assets[0].digest = 'sha256:' + crypto.createHash('sha256').update(fs.readFileSync(oldArchive)).digest('hex');
   fs.writeFileSync(checkCatalog, JSON.stringify([oldRelease]));
-  selectedRun = cli('stable:v3.0.6', checkCatalog, oldArchive, 'stable');
-  assert.equal(selectedRun.status, 0, selectedRun.stderr);
-  assert.equal(updater.installedIdentity(cliDest).version, '3.0.6', 'an older stable without the new runtime can still be selected explicitly');
+  // An older stable is refused before download (rollback goes through Restore); its legacy archive still validates.
+  selectedRun = cli('stable:v3.0.6', checkCatalog, missingZip, 'stable');
+  assert.notEqual(selectedRun.status, 0, 'stable downgrade is refused');
+  assert.match(JSON.parse(fs.readFileSync(cliStatus)).message, /older version/);
+  assert.equal(updater.installedIdentity(cliDest).version, '3.0.7');
+  updater.validateStaged(oldStable, { version: '3.0.6' });
   console.log('ok exact older/newer commit and stable selection; digest rejected before live copy');
 
   const ps = path.join(root, 'agent/update-applier.ps1');
@@ -327,7 +408,7 @@ try {
   fs.mkdirSync(unpacked);
   packed = cp.spawnSync('tar', ['-xf',archive,'-C',unpacked], { encoding:'utf8' });
   assert.equal(packed.status, 0, packed.stderr);
-  for (const rel of ['agent/update.js','agent/update-applier.ps1','agent/update-request-lock.ps1','agent/hidden-launcher.exe','host/agent.jsx','dist/index.html',
+  for (const rel of ['agent/update.js','agent/update-applier.ps1','agent/update-request-lock.ps1','agent/hidden-launcher.exe','host/agent.jsx','dist/index.html','agent/signin-check.js','agent/daemon/fingerprint.js',
     ...fs.readdirSync(path.join(root, 'dist/assets')).filter(n => n.endsWith('.js')).map(n => 'dist/assets/' + n)]) {
     assert(fs.readFileSync(path.join(unpacked, rel)).equals(fs.readFileSync(path.join(root, rel))), 'packaged source parity: ' + rel);
   }

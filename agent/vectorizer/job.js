@@ -59,6 +59,60 @@ async function waitForExportPage(page, timeoutMs) {
   }
 }
 
+/* Only the SVG download itself: the old '*://*vectorizer.ai*\/download*' also caught the
+   site's download icon. Locale subdomains (pt.vectorizer.ai) must match too; downloadHandler
+   checks the host, because this glob alone would also take e.g. evilvectorizer.ai. */
+const DOWNLOAD_PATTERN = '*://*vectorizer.ai/images/*/download*';
+
+/* vectorizer.ai or any of its subdomains (pt.vectorizer.ai is the same site). */
+function isSiteHost(url) {
+  try { return /(^|\.)vectorizer\.ai$/i.test(new URL(url).hostname); } catch (e) { return false; }
+}
+
+function headerOf(headers, name) {
+  const hit = (headers || []).find(h => String(h.name).toLowerCase() === name);
+  return hit ? String(hit.value) : '';
+}
+
+/* Fetch.requestPaused handler for the download. settle() receives {kind:'file', path},
+   {kind:'login'} or {kind:'noSvg', message}. Anything that is not the SVG is passed on
+   untouched (never a faked empty 200): a signed-out profile gets 303 -> /pricing, and
+   faking that response hid the bounce and ended as "did not finish writing". */
+function downloadHandler(client, svgPath, settle) {
+  return async (ev) => {
+    const pass = async () => { try { await client.send('Fetch.continueRequest', { requestId: ev.requestId }); } catch (e) {} };
+    const code = Number(ev.responseStatusCode) || 0;
+    const type = headerOf(ev.responseHeaders, 'content-type') || 'no content type';
+    const noSvg = { kind: 'noSvg', message: 'The site returned no SVG (HTTP ' + code + ', ' + type + ').' };
+    if (ev.resourceType === 'Image' || !isSiteHost(ev.request && ev.request.url)) return pass();
+    if (code >= 300 && code < 400) {
+      await pass();
+      let to = '';
+      try { to = new URL(headerOf(ev.responseHeaders, 'location'), (ev.request && ev.request.url) || SITE).href; } catch (e) {}
+      // Any other redirect may still lead to the file; the login watcher and timeout cover the rest.
+      if (isLoginPage(to)) settle({ kind: 'login' });
+      return;
+    }
+    if (code !== 200) { await pass(); return settle(noSvg); }
+    try {
+      const result = await client.send('Fetch.getResponseBody', { requestId: ev.requestId });
+      const data = result.base64Encoded ? Buffer.from(result.body, 'base64') : Buffer.from(result.body, 'utf8');
+      const head = data.toString('utf8', 0, 64);
+      if (!data.length || (!/<svg/i.test(head) && !/<\?xml/i.test(head))) { await pass(); return settle(noSvg); }
+      fs.writeFileSync(svgPath, data);
+      try { await client.send('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 200, body: result.body, base64Encoded: !!result.base64Encoded }); } catch (e) {}
+      settle({ kind: 'file', path: svgPath });
+    } catch (e) {
+      console.error('Fetch error:', e);
+      await pass();
+      settle({ kind: 'noSvg', message: 'The SVG download failed: ' + (e && e.message ? e.message : e) });
+    }
+  };
+}
+
+/* A signed-in account with no plan or credits gets the same bounce to /pricing as a signed-out one. */
+const LOGIN_REQUIRED = 'vectorizer.ai needs you signed in with an active plan. Use "Sign in", or check your vectorizer.ai subscription.';
+
 function makeRunError(message) {
   return { state: 'error', message: String(message || 'unknown error') };
 }
@@ -231,12 +285,13 @@ async function runJob(opts) {
     }
 
     let target = link;
-    try { target = new URL(link, SITE).href; } catch (e) { }
+    // Stay on the host the page is on: a profile may use a locale subdomain such as pt.vectorizer.ai.
+    try { target = new URL(link, isSiteHost(page.url()) ? page.url() : SITE).href; } catch (e) { }
     try { await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 }); }
     catch (e) { console.error('goto download page failed: ' + e.message); }
 
     if (isLoginPage(page.url()) || /\/support|\/pricing/i.test(page.url())) {
-      const err = { state: 'loginRequired', message: 'vectorizer.ai needs a signed-in account with downloads. Use "Sign in" once.' };
+      const err = { state: 'loginRequired', message: LOGIN_REQUIRED };
       writeStatus(statusPath, err); return err;
     }
 
@@ -246,7 +301,7 @@ async function runJob(opts) {
     }
     if (pageState === 'login') {
       await saveShot(page, debugDir, 'login-required.png');
-      const err = { state: 'loginRequired', message: 'vectorizer.ai needs a signed-in account with downloads. Use "Sign in" once.' };
+      const err = { state: 'loginRequired', message: LOGIN_REQUIRED };
       writeStatus(statusPath, err); return err;
     }
     if (pageState !== 'ready') {
@@ -266,26 +321,10 @@ async function runJob(opts) {
     // pending. Without a handler that becomes an unhandled rejection 60s later,
     // which kills the warm daemon and can overwrite an already-written status.
     fetchPromise.catch(() => {});
-    onRequestPaused = async (ev) => {
-      try {
-        const result = await client.send('Fetch.getResponseBody', { requestId: ev.requestId });
-        let data = result.base64Encoded ? Buffer.from(result.body, 'base64') : Buffer.from(result.body, 'utf8');
-        if (data.length > 0) {
-          const head = data.toString('utf8', 0, 64);
-          if (!/<svg/i.test(head) && !/<\?xml/i.test(head)) throw new Error('response body is not an SVG: ' + head.slice(0, 40));
-          fs.writeFileSync(svgPath, data);
-        }
-        try { await client.send('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 200, body: result.body, base64Encoded: !!result.base64Encoded }); } catch (e) {}
-        fetchResolve(svgPath);
-      } catch (e) {
-        console.error('Fetch error:', e);
-        try { await client.send('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 200, body: '', base64Encoded: false }); } catch (e2) {}
-        fetchResolve(null);
-      }
-    };
+    onRequestPaused = downloadHandler(client, svgPath, r => fetchResolve(r));
     client.on('Fetch.requestPaused', onRequestPaused);
     try {
-      await client.send('Fetch.enable', { patterns: [{ urlPattern: '*://*vectorizer.ai*/download*', requestStage: 'Response' }] });
+      await client.send('Fetch.enable', { patterns: [{ urlPattern: DOWNLOAD_PATTERN, requestStage: 'Response' }] });
     } catch (e) {
       try { await client.send('Fetch.disable'); } catch (e2) {}
       const err = { state: 'error', message: 'Fetch.enable failed: ' + (e && e.message ? e.message : e) };
@@ -320,7 +359,7 @@ async function runJob(opts) {
     let raced;
     try {
       raced = await Promise.race([
-        fetchPromise.then(p => ({ kind: 'file', path: p })),
+        fetchPromise,
         page.waitForFunction(() => {
           return /^\/(pricing|support|login|signin|sign-in)\/?$/.test(location.pathname);
         }, { timeout: 120000, polling: 150 }).then(() => ({ kind: 'login' }), () => ({ kind: 'timeout' }))
@@ -332,7 +371,12 @@ async function runJob(opts) {
 
     if (raced.kind === 'login' || isLoginPage(page.url()) || /\/support|\/pricing/i.test(page.url())) {
       await saveShot(page, debugDir, 'login-required.png');
-      const err = { state: 'loginRequired', message: 'vectorizer.ai needs a signed-in account with downloads. Use "Sign in" once.' };
+      const err = { state: 'loginRequired', message: LOGIN_REQUIRED };
+      writeStatus(statusPath, err); return err;
+    }
+    if (raced.kind === 'noSvg') {
+      await saveShot(page, debugDir, 'no-svg.png');
+      const err = { state: 'error', message: raced.message };
       writeStatus(statusPath, err); return err;
     }
     if (raced.kind !== 'file') {
@@ -365,5 +409,5 @@ async function runJob(opts) {
   }
 }
 
-module.exports = { runJob, makeRunError, isLoginPage, waitForExportPage };
+module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN };
 

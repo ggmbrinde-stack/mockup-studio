@@ -11,13 +11,18 @@ const code = stripTypeScriptTypes(fs.readFileSync(file, 'utf8'))
   .replace('export function isFreshUpdateCheck(', 'function isFreshUpdateCheck(')
   .replace('export function updateCheckDisplay(', 'function updateCheckDisplay(')
   .replace('export function isTargetInstalled(', 'function isTargetInstalled(')
+  .replace('export function isOlderStableTarget(', 'function isOlderStableTarget(')
   .replace('export function updateRunStatus(', 'function updateRunStatus(')
-  + '\nmodule.exports = { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus };';
+  + '\nmodule.exports = { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus, isOlderStableTarget };';
 const sandboxModule = { exports: {} };
 vm.runInNewContext(code, { module: sandboxModule, exports: sandboxModule.exports, String, Number });
-const { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus } = sandboxModule.exports;
+const { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus, isOlderStableTarget } = sandboxModule.exports;
 const text = (key, version) => key + (version ? ':' + version : '');
 const startedAt = 1_000_000;
+assert.equal(isOlderStableTarget({ version: '3.0.0' }, 'stable', '3.0.7'), true);
+assert.equal(isOlderStableTarget({ version: '3.0.10' }, 'stable', '3.0.7'), false);
+assert.equal(isOlderStableTarget({ version: '3.0.7' }, 'stable', '3.0.7'), false);
+assert.equal(isOlderStableTarget({ version: '3.0.0' }, 'commits', '3.0.7'), false);
 
 for (const state of ['available', 'uptodate']) {
   const stale = updateCheckDisplay({ state, current: '3.0.5', latest: '3.0.6', time: startedAt - 5, notes: 'Old news' }, '3.0.7', 0, text);

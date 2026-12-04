@@ -103,6 +103,51 @@ try {
   r = run(helper, ['-Action', 'WaitAgent']);
   assert.notEqual(r.code, 0); assert(r.out.includes('no valid PID'));
   assert(fs.existsSync(daemonInfo)); fs.rmSync(daemonInfo);
+  // One-shot runs: a fresh active status with a live process refuses before anything is stopped or replaced.
+  const jobStatus = path.join(work, 'agent-status-busy-0.json');
+  const deadJobPid = cp.spawnSync(process.execPath, ['-e', '']).pid;
+  fs.writeFileSync(jobStatus, JSON.stringify({ state: 'vectorizing', pid: process.pid, time: Date.now() }));
+  r = run(helper, ['-Action', 'WaitAgent']);
+  assert.notEqual(r.code, 0, 'busy one-shot run blocks replacement'); assert(r.out.includes('Vectorizing is in progress'), r.out.slice(-800));
+  for (const job of [{ state: 'uploading', pid: deadJobPid, time: Date.now() }, { state: 'done', pid: deadJobPid, time: Date.now() }]) {
+    fs.writeFileSync(jobStatus, JSON.stringify(job));
+    r = run(helper, ['-Action', 'WaitAgent']);
+    assert.equal(r.code, 0, 'finished or dead run does not block: ' + JSON.stringify(job) + r.out.slice(-800));
+  }
+  // The host's pid-less pre-launch marker counts as busy for 15 s, then not.
+  fs.writeFileSync(jobStatus, JSON.stringify({ state: 'starting', time: Date.now() }));
+  r = run(helper, ['-Action', 'WaitAgent']);
+  assert.notEqual(r.code, 0, 'fresh pid-less starting blocks'); assert(r.out.includes('Vectorizing is in progress'), r.out.slice(-800));
+  fs.writeFileSync(jobStatus, JSON.stringify({ state: 'starting', time: Date.now() - 20000 }));
+  r = run(helper, ['-Action', 'WaitAgent']);
+  assert.equal(r.code, 0, 'old pid-less starting does not block' + r.out.slice(-800));
+  fs.rmSync(jobStatus);
+  // A recorded warm daemon is stopped through the installed ctl (install and restore call this
+  // before replacing files); the helper never kills its PID or deletes its marker.
+  const exitedPid = cp.spawnSync(process.execPath, ['-e', '']).pid;
+  const ctlFile = path.join(dest, 'agent', 'daemon', 'ctl.js'), ctlOriginal = fs.readFileSync(ctlFile);
+  const ctlLog = path.join(base, 'ctl-calls.json');
+  fs.writeFileSync(daemonInfo, JSON.stringify({ pid: exitedPid, port: 1 }));
+  try {
+    fs.writeFileSync(ctlFile, 'process.exit(1)');
+    r = run(helper, ['-Action', 'WaitAgent']);
+    assert.notEqual(r.code, 0, 'failed daemon stop blocks replacement'); assert(r.out.includes('Could not stop the warm agent'), r.out.slice(-800));
+    // A busy daemon (jobs in flight) makes ctl refuse via --result; install, repair, restore and remove refuse too.
+    fs.writeFileSync(ctlFile, `const a = process.argv, i = a.indexOf('--result');
+      if (i > 0) require('fs').writeFileSync(a[i + 1], JSON.stringify({ ok: false, state: 'profile-busy' })); process.exitCode = 1;`);
+    const beforeBusy = fs.readFileSync(manifest);
+    r = run(helper, ['-Action', 'WaitAgent']);
+    assert.notEqual(r.code, 0, 'busy daemon blocks replacement'); assert(r.out.includes('Vectorizing is in progress'), r.out.slice(-800));
+    assert(fs.readFileSync(manifest).equals(beforeBusy) && fs.existsSync(daemonInfo), 'busy refusal changed nothing');
+    fs.writeFileSync(ctlFile, `require('fs').writeFileSync(${JSON.stringify(ctlLog)}, JSON.stringify(process.argv.slice(2)))`);
+    r = run(helper, ['-Action', 'WaitAgent']);
+    assert.equal(r.code, 0, r.out.slice(-800));
+    const ctlArgs = JSON.parse(fs.readFileSync(ctlLog, 'utf8'));
+    assert.deepEqual(ctlArgs.slice(0, 4), ['stop', '--work', work, '--result']);
+    assert(ctlArgs[4] && !fs.existsSync(ctlArgs[4]), 'ctl result file is temporary and removed');
+    assert(fs.existsSync(daemonInfo), 'helper never deletes the daemon marker');
+    assert(!/taskkill|Stop-Process/i.test(fs.readFileSync(helper, 'utf8')), 'helper never kills a PID');
+  } finally { fs.writeFileSync(ctlFile, ctlOriginal); fs.rmSync(daemonInfo, { force: true }); }
   const owned = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   assert(owned.pid);
   const status = path.join(work, 'agent-status-test.json');

@@ -107,6 +107,21 @@ function Invoke-Manifest([string]$node,[string]$mode,[string]$folder,[string]$Ot
   } finally { $ErrorActionPreference = $previous }
 }
 function Check-Agent-Exit {
+  $busy = 'Vectorizing is in progress. Let it finish, then retry. Nothing was changed.'
+  # One-shot runs: a fresh status in an active state with a live process means a job is in flight.
+  $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  foreach ($file in @(Get-ChildItem -LiteralPath $work -Filter 'agent-status*.json' -File -ErrorAction SilentlyContinue)) {
+    try { $job = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json } catch { continue }
+    if ($job.state -notin @('starting','launching','loading','uploading','vectorizing','result','downloading')) { continue }
+    $jobTime = 0.0; $jobPid = 0
+    if (-not [double]::TryParse([string]$job.time,[ref]$jobTime) -or ($nowMs - $jobTime) -ge 1800000) { continue }
+    if (-not [int]::TryParse([string]$job.pid,[ref]$jobPid) -or $jobPid -le 0) {
+      # The host writes a pid-less 'starting' marker just before it launches run.js.
+      if ($job.state -eq 'starting' -and ($nowMs - $jobTime) -ge 0 -and ($nowMs - $jobTime) -lt 15000) { throw $busy }
+      continue
+    }
+    if (Get-Process -Id $jobPid -ErrorAction SilentlyContinue) { throw $busy }
+  }
   $pids = @()
   $info = Join-Path $work 'agent-daemon.json'
   if (Test-Path -LiteralPath $info) {
@@ -119,8 +134,16 @@ function Check-Agent-Exit {
     $node = Node-Path
     $ctl = Join-Path $dest 'agent\daemon\ctl.js'
     if (-not $node -or -not (Test-Path -LiteralPath $ctl)) { throw 'Warm agent may be running, but its control script or Node.js is unavailable.' }
-    & $node $ctl stop --work $work 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not stop the warm agent. Close it and retry.' }
+    # --result makes ctl refuse (profile-busy) instead of stopping a daemon with jobs in flight.
+    $result = Join-Path ([IO.Path]::GetTempPath()) ('mockup-ctl-stop-' + [guid]::NewGuid().ToString('N') + '.json')
+    $state = ''
+    try {
+      & $node $ctl stop --work $work --result $result 2>&1 | Out-Null
+      $stopCode = $LASTEXITCODE
+      try { $state = [string]((Get-Content -LiteralPath $result -Raw | ConvertFrom-Json).state) } catch { }
+    } finally { Remove-Item -LiteralPath $result -Force -ErrorAction SilentlyContinue }
+    if ($state -eq 'profile-busy') { throw $busy }
+    if ($stopCode -ne 0) { throw 'Could not stop the warm agent. Close it and retry.' }
   }
   foreach ($file in @(Get-ChildItem -LiteralPath $work -Filter 'agent-status*.json' -File -ErrorAction SilentlyContinue)) {
     try { $item = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json; if ($item.pid -and [int]$item.pid -gt 0) { $pids += [int]$item.pid } } catch { }

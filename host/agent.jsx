@@ -15,6 +15,7 @@ VB.agentPaths = function () {
     run: ext + "/agent/run.js",
     login: ext + "/agent/login.js",
     autologin: ext + "/agent/autologin.js",
+    signinCheck: ext + "/agent/signin-check.js",
     adminConfig: ext + "/js/admin-config.js",
     profile: bridge + "/vectorizer-profile",
     out: bridge + "/agent-downloads",
@@ -39,6 +40,9 @@ VB.daemonStatus = function () {
     var age = new Date().getTime() - Number(s.time || 0);
     // The daemon heartbeats agent-daemon.json every minute: 3 min of silence = gone.
     if (!(age >= 0 && age < 3 * 60 * 1000)) return VB.toJSON({ state: "stale" });
+    // Agent code changed since it started, or an older daemon with no fingerprint: not
+    // reusable. The panel then runs daemon-start, and daemon/ctl.js restarts it when idle.
+    if (s.stale || !s.fingerprint) return VB.toJSON({ state: "stale", codeUpdated: true, pid: s.pid || 0 });
     return VB.toJSON({ state: "running", port: s.port, pid: s.pid, browserPid: s.browserPid, workers: s.workers || 1, token: s.token || "" });
   } catch (e) { return VB.toJSON({ state: "stopped" }); }
 };
@@ -75,6 +79,21 @@ VB.ensureFolder = function (path) {
   try { var f = new Folder(path); if (!f.exists) f.create(); return true; } catch (e) { return false; }
 };
 VB.quote = function (value) { return '"' + String(value).replace(/"/g, "") + '"'; };
+/* Launcher lines for one command. It logs to its own file next to its .cmd, then copies
+   that into agent-log.txt. A shared ">> agent-log.txt" failed the whole launch ("being
+   used by another process") while another agent process still had the file open; now a
+   busy agent-log.txt only leaves the per-launch .log behind. The command's exit code is
+   kept for the hidden launcher's log. */
+VB._loggedCommand = function (commandLine, cmdPath, sharedLog) {
+  var own = VB.quote(String(cmdPath).replace(/\.cmd$/i, "").replace(/\//g, "\\") + ".log");
+  var shared = VB.quote(String(sharedLog).replace(/\//g, "\\"));
+  return [
+    commandLine + " > " + own + " 2>&1",
+    "set VB_EXIT=%ERRORLEVEL%",
+    "type " + own + " >> " + shared + " 2>nul && del " + own,
+    "exit /b %VB_EXIT%"
+  ];
+};
 VB.NODE_MISSING = "Node.js was not found on this PC, so the vectorizer cannot start. Install Node.js LTS from nodejs.org, then run Install-Mockup-Studio.cmd again.";
 
 VB._startHiddenProcess = function (executable, args) {
@@ -148,7 +167,7 @@ VB._signInActive = function (pending, now) {
   if (!pending.launched) return true;
   try {
     var status = VB.fromJSON(VB.signInStatus(pending.id));
-    if (status && /^(cancelled|done|error|loginClosed|loginRequired)$/.test(status.state)) return false;
+    if (status && /^(cancelled|done|error|loginClosed|loginRequired|checked)$/.test(status.state)) return false;
     if (status && status.state === "signInStarting" && now - Number(status.time) >= 60000) return false;
   } catch (e) { }
   return true;
@@ -206,7 +225,19 @@ VB.signInHandover = function (mode, id, polling) {
   return launch();
 };
 
-/* mode: "run" | "login" | "daemon-start" | "daemon-stop" | "daemon-status".
+/* Checks, without a window, whether the vectorizer-profile is signed in. Read the result
+   with VB.signInStatus(id): {state:"checked", signIn:"signedIn"|"signedOut"|"unknown"}.
+   While it runs it counts as a sign-in, so no run or Warm Chrome start can take the profile. */
+VB.signInCheck = function (id) {
+  if (!/^[a-z0-9-]{1,60}$/.test(id)) return "error: invalid sign-in request";
+  var now = new Date().getTime();
+  if (VB._signInActive(VB._signInHandover, now)) return "error: another sign-in is in progress";
+  var started = VB.agentStart("signin-check", "", id);
+  if (started === "started") VB._signInHandover = { id: id, mode: "check", launched: true, deadline: now + 2 * 60 * 1000 };
+  return started;
+};
+
+/* mode: "run" | "login" | "signin-check" | "daemon-start" | "daemon-stop" | "daemon-status".
    For "run", extra may be a per-job status JSON path (bounded parallel batch).
    For "daemon-start", extra may be worker count ("1"-"4").
    Returns "started" or "error: ...". */
@@ -229,12 +260,14 @@ VB.agentStart = function (mode, pngPath, extra) {
     var script = p.run;
     if (mode === "login") script = p.login;
     else if (mode === "autologin") script = p.autologin;
+    else if (mode === "signin-check") script = p.signinCheck;
     var scriptFile = new File(script);
     if (!scriptFile.exists) return "error: agent script not found: " + script;
 
     var statusPath = p.status;
     var signingIn = mode === "login" || mode === "autologin";
-    var signPaths = signingIn && extra && /^[a-z0-9-]{1,60}$/.test(extra) ? VB._signInPaths(p, extra) : null;
+    var checking = mode === "signin-check";
+    var signPaths = (signingIn || checking) && extra && /^[a-z0-9-]{1,60}$/.test(extra) ? VB._signInPaths(p, extra) : null;
     if (signPaths) statusPath = signPaths.status;
     if (signingIn || mode === "daemon-start" || mode === "run") {
       var sign = null;
@@ -271,7 +304,7 @@ VB.agentStart = function (mode, pngPath, extra) {
         if (statusFile.open("w")) { statusFile.write('{"time":' + (new Date().getTime()) + ',"state":"starting"}'); statusFile.close(); }
         else if (statusFile.exists) { statusFile.remove(); }
       } catch (eStatus) { try { if (statusFile.exists) statusFile.remove(); } catch (eStatus2) { } }
-    } else if (mode !== "login" && mode !== "autologin" && mode.indexOf("daemon-") !== 0) {
+    } else if (mode !== "login" && mode !== "autologin" && !checking && mode.indexOf("daemon-") !== 0) {
       var statusFile0 = new File(p.status);
       try { if (statusFile0.exists) statusFile0.remove(); } catch (eS0) {}
     }
@@ -292,6 +325,9 @@ VB.agentStart = function (mode, pngPath, extra) {
     } else if (mode === "autologin") {
       args.push(VB.quote(script)); args.push("--profile " + VB.quote(p.profile)); args.push("--status " + VB.quote(statusPath));
       args.push("--config " + VB.quote(p.adminConfig));
+    } else if (checking) {
+      if (!signPaths) return "error: invalid sign-in request";
+      args.push(VB.quote(script)); args.push("--profile " + VB.quote(p.profile)); args.push("--work " + VB.quote(p.work)); args.push("--status " + VB.quote(statusPath));
     } else if (mode === "daemon-start" || mode === "daemon-stop" || mode === "daemon-status") {
       var ctl = p.agent + "/daemon-ctl.js"; var ctlFile = new File(ctl);
       if (!ctlFile.exists) return "error: daemon-ctl not found: " + ctl;
@@ -305,8 +341,8 @@ VB.agentStart = function (mode, pngPath, extra) {
       args.push("--debug " + VB.quote(p.debug)); args.push("--work " + VB.quote(p.work)); args.push("--timeout 300000");
     }
 
-    if (signPaths) args.push("--cancel " + VB.quote(signPaths.cancel));
-    var launchKey = (mode === "run" && customStatus) ? VB._statusKey(statusPath) : "run";
+    if (signPaths && !checking) args.push("--cancel " + VB.quote(signPaths.cancel));
+    var launchKey = (mode === "run" && customStatus) ? VB._statusKey(statusPath) : (checking ? "signin-check" : "run");
     // Every attempt gets its own launcher files. Rewriting the same file while Windows
     // is still opening the previous copy is one of the ways a launch disappears with
     // no trace at all, which is what a batch item stuck at "starting" means.
@@ -316,11 +352,12 @@ VB.agentStart = function (mode, pngPath, extra) {
     var cmd = new File(cmdPath); cmd.encoding = "ASCII";
     if (!cmd.open("w")) return "error: cannot write " + cmdPath;
     cmd.writeln("@echo off"); cmd.writeln("cd /d " + VB.quote(p.agent));
-    cmd.writeln(VB.quote(node) + " " + args.join(" ") + " >> " + VB.quote(p.log) + " 2>&1");
+    var runLines = VB._loggedCommand(VB.quote(node) + " " + args.join(" "), cmdPath, p.log);
+    for (var rl = 0; rl < runLines.length; rl++) cmd.writeln(runLines[rl]);
     cmd.close();
     var cmdCheck = new File(cmdPath);
     if (!cmdCheck.exists || cmdCheck.length < 10) return "error: launcher not written: " + cmdPath;
-    if (signingIn) {
+    if (signingIn || checking) {
       var signStatus = new File(statusPath);
       signStatus.encoding = "UTF-8";
       if (!signStatus.open("w")) return "error: cannot initialize sign-in status";
@@ -329,7 +366,7 @@ VB.agentStart = function (mode, pngPath, extra) {
     }
     var started = VB._psLaunch(p, launchKey, VB._startHiddenCmd(cmdPath));
     if (started !== "ok") {
-      if (signingIn) (new File(statusPath)).remove();
+      if (signingIn || checking) (new File(statusPath)).remove();
       return started;
     }
     if (mode === "run") { try { $.sleep(300); } catch (eSleep) {} }
@@ -502,7 +539,8 @@ VB.startUpdate = function (action, channel, targetId, id) {
     if (!cmd.open("w")) return "error: cannot write " + cmdPath;
     cmd.writeln("@echo off");
     cmd.writeln("cd /d " + VB.quote(p.agent));
-    cmd.writeln(VB.quote(node) + " " + updateArgs + " >> " + VB.quote(p.log) + " 2>&1");
+    var updateLines = VB._loggedCommand(VB.quote(node) + " " + updateArgs, cmdPath, p.log);
+    for (var ul = 0; ul < updateLines.length; ul++) cmd.writeln(updateLines[ul]);
     cmd.close();
     var cmdCheck = new File(cmdPath);
     if (!cmdCheck.exists || cmdCheck.length < 10) return "error: launcher not written: " + cmdPath;

@@ -75,6 +75,8 @@ const RUNTIME_FEATURES = [
   ['agent/update.js', 'update-applier.ps1', 'agent/update-applier.ps1'],
   ['agent/update.js', 'update-request-lock.ps1', 'agent/update-request-lock.ps1'],
   ['agent/vectorizer/job.js', './export-options', 'agent/vectorizer/export-options.js'],
+  ['agent/daemon/server.js', '../signin-check', 'agent/signin-check.js'],
+  ['agent/daemon/server.js', './fingerprint', 'agent/daemon/fingerprint.js'],
 ];
 const REQUIRED_FILES = [...CORE_RUNTIME_FILES, 'dist/csinterface.js', 'js/admin-config.js', 'js/whats-new.js',
   ...RUNTIME_FEATURES.flatMap(([, , ...files]) => files)];
@@ -354,6 +356,57 @@ function runApplier(args) {
   }
 }
 
+const BUSY_MESSAGE = 'Vectorizing is in progress, so nothing was changed. Try the update when it finishes.';
+const ACTIVE_JOB_STATES = new Set(['starting', 'launching', 'loading', 'uploading', 'vectorizing', 'result', 'downloading']);
+const JOB_STATUS_FRESH_MS = 30 * 60 * 1000;
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } // signal 0 only probes
+}
+
+// Refuse before any download or file change while a one-shot run or the warm daemon has jobs in flight.
+function assertNotVectorizing(opts) {
+  let names = [];
+  try { names = fs.readdirSync(opts.work); } catch (e) { }
+  for (const name of names) {
+    if (!/^agent-status.*\.json$/.test(name)) continue;
+    let s;
+    try { s = JSON.parse(fs.readFileSync(path.join(opts.work, name), 'utf8')); } catch (e) { continue; }
+    const pid = Number(s && s.pid), age = Date.now() - Number(s && s.time);
+    // The host writes a pid-less 'starting' marker just before it launches run.js.
+    if (s && s.state === 'starting' && !(pid > 0) && age >= 0 && age < 15000) throw new Error(BUSY_MESSAGE);
+    if (ACTIVE_JOB_STATES.has(s.state) && Date.now() - Number(s.time) < JOB_STATUS_FRESH_MS &&
+        Number.isSafeInteger(pid) && pid > 0 && pidAlive(pid)) throw new Error(BUSY_MESSAGE);
+  }
+  if (!fs.existsSync(path.join(opts.work, 'agent-daemon.json'))) return;
+  const r = spawnSync(process.execPath, [path.join(opts.install, 'agent', 'daemon', 'ctl.js'), 'status', '--work', opts.work],
+    { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+  let health = null;
+  try { health = JSON.parse(String(r.stdout || '').trim().split(/\r?\n/).pop()); } catch (e) { }
+  if (health && Number(health.active) > 0) throw new Error(BUSY_MESSAGE);
+}
+
+// A running warm daemon keeps the old agent code in memory, so stop it through its own
+// control script before any file changes. Never kill its PID or delete its control file here.
+function stopWarmAgent(opts) {
+  if (!fs.existsSync(path.join(opts.work, 'agent-daemon.json'))) return;
+  // --result makes ctl refuse (profile-busy) instead of stopping a daemon with jobs in flight.
+  const result = path.join(os.tmpdir(), 'mockup-ctl-stop-' + crypto.randomUUID() + '.json');
+  let r, state = '';
+  try {
+    r = spawnSync(process.execPath, [path.join(opts.install, 'agent', 'daemon', 'ctl.js'), 'stop', '--work', opts.work, '--result', result],
+      { windowsHide: true, encoding: 'utf8', timeout: 60000 });
+    try { state = String(JSON.parse(fs.readFileSync(result, 'utf8')).state || ''); } catch (e) { }
+  } finally {
+    try { fs.unlinkSync(result); } catch (e) { }
+  }
+  if (state === 'profile-busy') throw new Error(BUSY_MESSAGE);
+  if (r.error || r.status !== 0) {
+    const detail = String(r.stdout || r.stderr || (r.error && r.error.message) || '').trim().slice(0, 200);
+    throw new Error('The warm agent could not be stopped, so nothing was changed. Stop it and try again.' + (detail ? ' (' + detail + ')' : ''));
+  }
+}
+
 function leaseArgs(opts) {
   return opts.requestLock ? ['-RequestLock', opts.requestLock, '-RequestOwner', String(process.pid)] : [];
 }
@@ -412,6 +465,10 @@ async function apply(opts, status) {
   if (rel.channel === 'commits' ? rel.commit === installed.commit : rel.version === installed.version && !installed.commit) {
     writeStatus(status, { state: 'uptodate', current: installed.version, latest: rel.version, channel: opts.channel }); return;
   }
+  if (rel.channel === 'stable' && compareVersions(rel.version, installed.version) < 0) {
+    throw new Error("This is an older version. Use Restore previous, or that version's installer.");
+  }
+  assertNotVectorizing(opts);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mockup-update-'));
   try {
@@ -430,6 +487,7 @@ async function apply(opts, status) {
   validateStaged(root, rel);
   const dependencyLock = verifiedDependencyLock(opts.install, root);
   const backup = path.join(opts.work, 'backups', installed.version + '-' + stamp());
+  stopWarmAgent(opts);
   writeStatus(status, { state: 'installing', current: installed.version, latest: rel.version, backup, targetId: rel.id });
   runApplier(['-Mode', 'apply', '-Source', root, '-Dest', opts.install, '-Backup', backup, '-Status', status,
     '-Version', rel.version, '-Previous', installed.version, '-TargetId', rel.id, '-Commit', rel.commit || '',
@@ -446,8 +504,10 @@ function restore(opts, status) {
   if (!selected) throw new Error('Selected backup is invalid or missing.');
   const installed = installedIdentity(opts.install);
   const src = path.join(opts.work, 'backups', selected.id);
+  assertNotVectorizing(opts);
   const dependencyLock = verifiedDependencyLock(opts.install, src);
   const backup = path.join(opts.work, 'backups', installed.version + '-before-restore-' + stamp());
+  stopWarmAgent(opts);
   writeStatus(status, { state: 'installing', restoring: true, version: selected.version, targetId: selected.id });
   runApplier(['-Mode', 'restore', '-Source', src, '-Dest', opts.install, '-Backup', backup, '-Status', status,
     '-Version', selected.version, '-Previous', installed.version, '-TargetId', selected.id,
@@ -480,6 +540,9 @@ async function main() {
     throw error;
   }
   opts.requestLock = lock;
+  // The panel fails a request with no status after 20 s, and the catalog and busy checks can take longer.
+  // 'installing' is what the panel already shows for apply/restore and keeps polling on.
+  if (action !== 'check') writeStatus(status, { state: 'installing', restoring: action === 'restore' });
   try {
     if (action === 'check') return await check(opts, status);
     if (action === 'apply') return await apply(opts, status);

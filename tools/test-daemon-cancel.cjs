@@ -28,6 +28,163 @@ server.listen(0,'127.0.0.1',()=>{
  fs.writeFileSync(record,JSON.stringify({time:Date.now(),pid:process.pid,port:server.address().port,profile,token:'fixture',state:'ready'}));
 });
 `);
+// Code-fingerprint daemon: argv fingerprint ('none' = older daemon) and busy window in ms.
+const fpSource = path.join(base, 'fake-fp-daemon.cjs');
+fs.writeFileSync(fpSource, `
+const fs=require('fs'),http=require('http');
+const [record,profile,fp,busyMs,events]=process.argv.slice(2);
+const busyUntil=Date.now()+Number(busyMs);
+const log=e=>fs.appendFileSync(events,JSON.stringify(Object.assign({at:Date.now(),busyUntil},e))+'\\n');
+const fpField=fp==='none'?{}:{fingerprint:fp};
+const server=http.createServer((req,res)=>{
+ if(req.url==='/health'){res.end(JSON.stringify(Object.assign({ok:true,workers:1,pid:process.pid,profile,active:Date.now()<busyUntil?1:0},fpField)));return}
+ if(req.url==='/stop'){log({ev:'stop'});res.end('{"ok":true}');setTimeout(()=>server.close(()=>process.exit(0)),300);return}
+ if(req.url==='/run'){let b='';req.on('data',c=>b+=c);req.on('end',()=>{log({ev:'run'});fs.writeFileSync(JSON.parse(b).status,JSON.stringify({state:'done',svgPath:'x.svg'}));res.statusCode=202;res.end('{"accepted":true}')});return}
+ res.statusCode=404;res.end('{}');
+});
+server.listen(0,'127.0.0.1',()=>fs.writeFileSync(record,JSON.stringify(Object.assign({time:Date.now(),pid:process.pid,port:server.address().port,profile,token:'fx',state:'ready',workers:1},fpField))));
+`);
+const fakes = [];
+const events = path.join(base, 'fp-events.jsonl');
+// run.js restarts a stale daemon through deps.startDaemon here, so the fresh one is a fake too.
+const freshEvents = path.join(base, 'fp-fresh.jsonl');
+const freshDeps = (fp, started) => ({ startDaemon: async () => { started.push(await startFp(fp, 0, freshEvents)); } });
+const evs = (log = events) => { try { return fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
+async function startFp(fp, busyMs = 0, log = events) {
+  try { fs.rmSync(log); } catch { }
+  const d = cp.spawn(process.execPath, [fpSource, record, profile, fp, String(busyMs), log], { stdio: 'ignore' });
+  fakes.push(d);
+  await until(() => read()?.pid === d.pid);
+  return d;
+}
+const exited = d => new Promise(r => d.exitCode !== null ? r() : d.on('exit', r));
+const alive = d => d.exitCode === null;
+const ctlStart = () => cp.spawnSync(process.execPath, [ctl, 'start', '--work', work, '--profile', profile, '--workers', '1'], { encoding: 'utf8', timeout: 30000 });
+/* After a stale stop, ctl starts a real server.js: headless Chrome on the temp profile, no
+   page loaded. Check it carries the current fingerprint, then stop it the normal way. */
+function freshStarted(res, oldPid, current) {
+  const out = JSON.parse(res.stdout.trim().split('\n').pop());
+  assert.notEqual(out.pid, oldPid);
+  if (out.ok) {
+    assert.equal(out.message, 'Warm Chrome restarted: code updated');
+    assert.equal(read()?.fingerprint, current, 'fresh daemon records the current fingerprint');
+  } else assert.equal(out.state, 'start-timeout', res.stdout + res.stderr); // no Chrome here
+  const stopped = cp.spawnSync(process.execPath, [ctl, 'stop', '--work', work], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(read(), null, 'fresh daemon stopped: ' + stopped.stdout);
+}
+
+async function fingerprintCases() {
+  const { codeFingerprint, isStale } = require('../agent/daemon/fingerprint');
+  const current = codeFingerprint();
+  assert.equal(isStale({ ok: true, fingerprint: current }), false);
+  assert.equal(isStale({ ok: true }), true, 'no fingerprint = older daemon = stale');
+
+  // (a) matching fingerprint: ctl reuses it and run.js posts the job.
+  let d = await startFp(current);
+  const reuse = ctlStart();
+  assert.equal(reuse.status, 0, reuse.stdout + reuse.stderr);
+  assert(alive(d) && !evs().some(e => e.ev === 'stop'), 'current daemon is reused, not stopped');
+  assert.equal((await run()).state, 'done');
+  assert.deepEqual(evs().map(e => e.ev), ['run']);
+  d.kill(); await exited(d); fs.rmSync(record, { force: true });
+  console.log('ok (a) a daemon with the current code fingerprint is reused');
+
+  // (b) mismatch while idle: ctl stops it through its stop path, then starts a fresh one.
+  d = await startFp('0'.repeat(64));
+  const restart = ctlStart();
+  await exited(d);
+  assert.deepEqual(evs().map(e => e.ev), ['stop'], 'old daemon stopped via /stop, never posted to');
+  freshStarted(restart, d.pid, current);
+  console.log('ok (b) an idle daemon with old code is stopped through daemon-ctl, then started fresh');
+
+  // (f) two run.js jobs at once (workers=2): one stop, one fresh start, both jobs posted to it.
+  d = await startFp('0'.repeat(64));
+  const started = [];
+  const job = n => tryDaemon({ work, profile, status: path.join(base, 'job-' + n + '.json') }, freshDeps(current, started));
+  const both = await Promise.all([job(1), job(2)]);
+  await exited(d);
+  assert.deepEqual(both.map(r => r && r.state), ['done', 'done'], 'no one-shot fallback: ' + JSON.stringify(both));
+  assert.deepEqual(evs().map(e => e.ev), ['stop'], 'old daemon stopped once and never posted to');
+  assert.equal(started.length, 1, 'one fresh start');
+  assert.deepEqual(evs(freshEvents).map(e => e.ev), ['run', 'run'], 'both jobs went to the fresh daemon');
+  assert(!fs.existsSync(path.join(work, 'agent-daemon-restart.lock')), 'restart lock released');
+  started[0].kill(); await exited(started[0]); fs.rmSync(record, { force: true });
+  console.log('ok (f) parallel jobs share one restart of an old daemon, with no one-shot Chrome');
+
+  // (g) a restart that still serves old code ends in an error: no loop, no one-shot.
+  d = await startFp('0'.repeat(64));
+  const again = [];
+  const looped = await tryDaemon({ work, profile, status: path.join(base, 'job.json') }, freshDeps('1'.repeat(64), again));
+  await exited(d);
+  assert.equal(looped && looped.state, 'error');
+  assert.match(looped.message, /after a restart/);
+  assert.equal(again.length, 1, 'restarted once only');
+  again[0].kill(); await exited(again[0]); fs.rmSync(record, { force: true });
+  console.log('ok (g) a restart is tried once per job');
+
+  // (h) a restart lock left behind (empty and old, or from a dead pid) is taken over.
+  const lock = path.join(work, 'agent-daemon-restart.lock');
+  for (const [body, ageMs] of [['', 3600000], ['99999999', 0]]) {
+    d = await startFp('0'.repeat(64));
+    fs.writeFileSync(lock, body);
+    if (ageMs) fs.utimesSync(lock, new Date(Date.now() - ageMs), new Date(Date.now() - ageMs));
+    const took = [];
+    const r = await tryDaemon({ work, profile, status: path.join(base, 'job.json') }, freshDeps(current, took));
+    await exited(d);
+    assert.equal(r && r.state, 'done', 'lock ' + JSON.stringify(body) + ' was taken over: ' + JSON.stringify(r));
+    assert(!fs.existsSync(lock), 'lock released');
+    took[0].kill(); await exited(took[0]); fs.rmSync(record, { force: true });
+  }
+  console.log('ok (h) an old empty or dead-pid restart lock is taken over');
+
+  // (c) mismatch while busy: no stop mid-run; ctl refuses, run.js waits for the drain.
+  d = await startFp('0'.repeat(64), 2500);
+  const busy = ctlStart();
+  assert.equal(busy.status, 1);
+  assert.match(busy.stdout, /stale-busy/);
+  assert(alive(d) && evs().length === 0, 'busy stale daemon is not stopped');
+  const restarted = [];
+  const drained = tryDaemon({ work, profile, status: path.join(base, 'job.json') }, freshDeps(current, restarted));
+  const waitingMsg = () => { try { return /code updated/.test(JSON.parse(fs.readFileSync(path.join(base, 'job.json'), 'utf8')).message || ''); } catch { return false; } };
+  await until(waitingMsg, 2000).catch(() => { throw new Error('no "waiting for restart" status'); });
+  assert.equal((await drained).state, 'done');
+  const stop = evs().find(e => e.ev === 'stop');
+  assert(stop && stop.at >= stop.busyUntil, 'stopped only after its run finished');
+  assert(!evs().some(e => e.ev === 'run'), 'no new run posted to old code');
+  assert.deepEqual(evs(freshEvents).map(e => e.ev), ['run'], 'job went to the fresh daemon');
+  await exited(d);
+  restarted[0].kill(); await exited(restarted[0]); fs.rmSync(record, { force: true });
+  console.log('ok (c) a busy daemon with old code finishes its runs before it is stopped');
+
+  // (d) an older daemon without a fingerprint is stale: host stops reusing it, ctl restarts it.
+  d = await startFp('none');
+  const hostSource = fs.readFileSync(path.join(root, 'host/agent.jsx'), 'utf8');
+  const statusFn = hostSource.slice(hostSource.indexOf('VB.daemonStatus = function'), hostSource.indexOf('VB.getNodeExe = function'));
+  const VB = { agentPaths: () => ({ work }), readTextFile: p => { try { return fs.readFileSync(p, 'utf8'); } catch { return ''; } }, fromJSON: JSON.parse, toJSON: JSON.stringify };
+  vm.runInNewContext(statusFn, { VB, Date, Number });
+  await wait(50); // the host reads a record written this very millisecond as age < 0 (stale)
+  assert.deepEqual(JSON.parse(VB.daemonStatus()), { state: 'stale', codeUpdated: true, pid: d.pid });
+  const old = ctlStart();
+  await exited(d);
+  assert.deepEqual(evs().map(e => e.ev), ['stop'], old.stdout);
+  freshStarted(old, d.pid, current);
+  fs.writeFileSync(record, JSON.stringify({ time: Date.now(), pid: 1, port: 2, token: 't', fingerprint: current }));
+  assert.equal(JSON.parse(VB.daemonStatus()).state, 'running', 'current daemon reads as running');
+  fs.rmSync(record);
+  console.log('ok (d) a daemon without a fingerprint is treated as stale');
+
+  // (e) one unanswered /health never deletes the marker, stale or not.
+  fs.writeFileSync(record, JSON.stringify({ time: Date.now() - 500000, pid: process.pid, port: 9, profile, token: 'live', state: 'ready' }));
+  assert.equal((await run()).state, 'error');
+  assert(read(), 'run.js keeps the marker');
+  const probe = ctlStart();
+  assert.notEqual(probe.status, 0);
+  assert.match(probe.stdout, /profile-busy/);
+  assert.equal(read()?.token, 'live', 'ctl keeps the marker');
+  fs.rmSync(record);
+  console.log('ok (e) the marker survives an unanswered health probe');
+}
+
 async function until(fn, ms = 4000) {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (fn()) return; await wait(40); }
@@ -116,10 +273,14 @@ async function main() {
     assert.deepEqual(JSON.parse(fs.readFileSync(result, 'utf8')), { ok: false, state: 'profile-unknown' });
     assert.equal(fs.readFileSync(record, 'utf8'), '{broken');
     console.log('ok dead stale record clears; live startup timeout refuses fallback and second daemon');
+    fs.rmSync(record);
+    await fingerprintCases();
   } finally {
     try { daemon.kill(); } catch { }
+    for (const d of fakes) { try { d.kill(); } catch { } }
     const target = path.resolve(base);
-    if (target.startsWith(path.resolve(os.tmpdir()) + path.sep)) fs.rmSync(target, { recursive:true, force:true });
+    // A just-killed child can still hold the folder for a moment on Windows.
+    if (target.startsWith(path.resolve(os.tmpdir()) + path.sep)) fs.rmSync(target, { recursive:true, force:true, maxRetries:10, retryDelay:200 });
   }
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

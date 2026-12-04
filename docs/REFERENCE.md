@@ -39,8 +39,10 @@ Copy-Item "$src\dist\*" "$dst\dist\" -Recurse -Force
 Copy-Item "$src\host\*.jsx" "$dst\host\" -Force
 ```
 
-Agent changes: copy the touched files under `agent\` (never `node_modules`); dependency changes need the
-installer. Verify parity with `Get-FileHash` afterwards. Reload rules: panel files on panel reopen;
+Agent changes: **stop Warm Chrome first**, because it survives an Illustrator restart and keeps old code in
+memory: `node "$dst\agent\daemon\ctl.js" stop --work "$env:USERPROFILE\Documents\VectorizerBridge"`
+(never taskkill, never delete `agent-daemon.json`). Then copy the touched files under `agent\` (never
+`node_modules`); dependency changes need the installer. Verify parity with `Get-FileHash` afterwards. Reload rules: panel files on panel reopen;
 `host/*.jsx` after a full Illustrator quit/reopen; `agent/*` after stopping the Warm Chrome daemon.
 
 ## Knowledge sources

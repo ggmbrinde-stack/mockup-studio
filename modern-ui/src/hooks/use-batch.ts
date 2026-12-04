@@ -12,6 +12,9 @@ export function useBatch() {
   const launchQueueRef = useRef<Array<Function>>([]);
   const launchingRef = useRef(false);
   const daemonTriesRef = useRef<Record<number, number>>({});
+  const restartingRef = useRef(false); // a stale Warm Chrome is being restarted
+  const staleFailedRef = useRef(false); // that restart timed out in this batch: fail, don't re-arm
+
   const lastBatchStatusRef = useRef("");
 
   const batchLabel = useCallback((key: string, vars: any): string => {
@@ -27,7 +30,8 @@ export function useBatch() {
     const map: Record<string, string> = {
       starting: "statusAgentLaunch", launching: "statusAgentLaunch", loading: "statusAgentLoading",
       uploading: "statusUploading", vectorizing: "statusVectorizing", result: "statusResult",
-      downloading: "statusDownloading", placing: "statusPlacing",
+      downloading: "statusDownloading", placing: "statusPlacing", done: "statusPlacing",
+      error: "statusAgentError", loginRequired: "statusLoginRequired",
     };
     return actions.t(map[s && s.state] || "statusVectorizing");
   }, [actions.t]);
@@ -184,6 +188,18 @@ export function useBatch() {
 
   const tryDaemonSubmit = useCallback((j: any, token: number): boolean => {
     if (!live.current.settings.warmDaemon) return false;
+    if (staleFailedRef.current) {
+      batchFailJob(j, actions.t("statusWarmRestartFailed"), token);
+      return true;
+    }
+    if (restartingRef.current) {
+      // Hold items until the restarted daemon is up: a per-item Chrome would share its profile.
+      j.phase = "agent";
+      j.stageLabel = actions.t("statusWaitingSlot");
+      updateBatchStatus();
+      setTimeout(() => { if (token === live.current.runToken && live.current.batch && !live.current.batch.cancelled && !j.done) launchBatchAgent(j, token); }, 900);
+      return true;
+    }
     const target = daemonTarget();
     const paths = live.current.agentPaths;
     if (!target || !paths || !paths.out || !paths.profile) return false;
@@ -209,7 +225,17 @@ export function useBatch() {
         pollBatchJob(j, token);
         return;
       }
-      if (code === 503 || code === 409) {
+      let stale = false;
+      try { stale = !!JSON.parse(xhr.responseText || "{}").stale; } catch { }
+      if (stale && staleFailedRef.current) return batchFailJob(j, actions.t("statusWarmRestartFailed"), token);
+      if (stale && !restartingRef.current) {
+        // Old code after an update: restart it once (ctl waits for its runs), requeue like busy.
+        restartingRef.current = true;
+        actions.log("Warm Chrome runs old code; restarting it after its current runs.");
+        const workers = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
+        waitForWarmDaemon(workers, token, () => { restartingRef.current = false; });
+      }
+      if (stale || code === 503 || code === 409) {
         j.stageLabel = actions.t("statusWaitingSlot");
         updateBatchStatus();
         setTimeout(() => { if (alive()) launchBatchAgent(j, token); }, 800);
@@ -348,7 +374,9 @@ export function useBatch() {
 
   const waitForWarmDaemon = useCallback((workers: number, token: number, done: () => void, batchOverride?: any) => {
     const deadline = Date.now() + 20000;
-    let started = false;
+    // A stale daemon is restarted only once its runs finish, so allow up to one job timeout.
+    const staleDeadline = Date.now() + 330000;
+    let lastStart = 0, sawStale = false;
     actions.log("Waiting for warm Chrome (workers=" + workers + ") …");
     function poll() {
       if (token !== live.current.runToken || !(live.current.batch || batchOverride)) return;
@@ -358,15 +386,21 @@ export function useBatch() {
         if (s && (s.port || s.state)) actions.setState({ daemon: s as any });
         const running = (s.state === "running" || s.state === "ready");
         const cur = parseInt(s.workers, 10);
-        if (running && (!isFinite(cur) || cur >= workers)) return done();
-        if (!started) {
-          started = true;
+        if (running && (!isFinite(cur) || cur >= workers)) {
+          if (sawStale) actions.log("Warm Chrome restarted: code updated");
+          return done();
+        }
+        sawStale = sawStale || !!s.codeUpdated;
+        // ctl refuses to stop a busy stale daemon ("stale-busy"), so ask again now and then.
+        if (!lastStart || (s.codeUpdated && Date.now() - lastStart > 15000)) {
+          lastStart = Date.now();
           evalJsx(`VB.agentStart('daemon-start', '', ${JSON.stringify(String(workers))})`, (r: any) => {
             if (String(r) !== "started") actions.log("Warm Chrome start failed: " + r);
           });
         }
-        if (Date.now() > deadline) {
-          actions.log("Warm Chrome was not ready in 20s; continuing with per-item launches.");
+        if (Date.now() > (sawStale ? staleDeadline : deadline)) {
+          if (sawStale) staleFailedRef.current = true;
+          actions.log(sawStale ? "Warm Chrome did not restart in time; the remaining items fail." : "Warm Chrome was not ready in 20s; continuing with per-item launches.");
           return done();
         }
         setTimeout(poll, 500);
@@ -377,6 +411,7 @@ export function useBatch() {
 
   const vectorize = useCallback(() => {
     if (live.current.busy || live.current.waiting || live.current.login) return;
+    if (live.current.update.downloading) { actions.showError(actions.t("updateVectorizePaused")); return; }
     if (!hostOk) { actions.showError(actions.t("errorHost")); return; }
     /* A new attempt hides the previous failure instead of leaving it on screen. */
     actions.setState({ _errorText: "" });
@@ -417,6 +452,8 @@ export function useBatch() {
       };
       actions.setState({ waiting: true, runStartedAt: Date.now(), batch });
       daemonTriesRef.current = {};
+      restartingRef.current = false;
+      staleFailedRef.current = false;
       const workers = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
       actions.log("Batch start: " + count + " item(s), workers=" + workers);
       function beginParallelBatch() {

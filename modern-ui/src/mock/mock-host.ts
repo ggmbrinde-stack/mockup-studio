@@ -24,6 +24,7 @@ const AGENT_STAGES = ["uploading", "vectorizing", "vectorizing", "result", "down
 
 let loginStartedAt = 0;
 let loggedIn = false;
+let signInCheckStatus = "";
 let updatePhase = "uptodate";
 let batchCount = 3;
 let failItem: number | null = null;
@@ -95,6 +96,8 @@ function answer(script: string): string {
     setTimeout(() => { updatePhase = "uptodate"; }, 1200);
     return "started";
   }
+  if (s.indexOf("VB.signInCheck(") >= 0) { signInCheckStatus = s.replace("signInCheck", "signInStatus"); return "started"; }
+  if (signInCheckStatus && s === signInCheckStatus) return '{"state":"checked","signIn":"signedIn","time":' + now() + "}";
   if (s.indexOf("VB.agentStart(") >= 0 || s.indexOf("VB.signInHandover(") >= 0) {
     if (s.indexOf("'cancel'") >= 0) return "cancelled";
     if (s.indexOf("'login'") >= 0 || s.indexOf("'autologin'") >= 0) { loginStartedAt = now(); loggedIn = false; }
@@ -407,8 +410,14 @@ function presetPatch(id: string, core: Core): any {
         _statusTone: "accent",
         _detailText: "",
         update: {
+          channel: "stable", installedCommit: "", backups: [], selectedBackup: "",
+          targets: [
+            { id: "stable:v3.0.2", version: "3.0.2", commit: "", date: "2026-12-01", notes: "" },
+            { id: "stable:v3.0.0", version: "3.0.0", commit: "", date: "2026-11-01", notes: "" },
+          ],
+          selectedId: "stable:v3.0.2",
           available: true, checking: false, downloading: false, staged: false,
-          remoteVersion: "3.0.1", stagedVersion: "", current: APP_VERSION,
+          remoteVersion: "3.0.2", stagedVersion: "", current: APP_VERSION,
           statusText: statusOf(t, "updateAvailable", { version: "3.0.1" }),
           notes: "v3.0.1 — Smaller compact window • Batch cancel cleans up its notes • Faster SVG history",
           needsRestart: false, hasBackups: true,
@@ -434,6 +443,7 @@ function presetPatch(id: string, core: Core): any {
 }
 
 const IDLE_UPDATE = () => ({
+  channel: "stable", targets: [], selectedId: "", backups: [], selectedBackup: "", installedCommit: "",
   available: false, checking: false, downloading: false, staged: false,
   remoteVersion: "", stagedVersion: "", current: APP_VERSION, statusText: "", notes: "",
   needsRestart: false, hasBackups: false,

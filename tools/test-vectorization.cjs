@@ -63,6 +63,7 @@ function host(selection) {
 
 function panel(h, options = {}) {
   const history = [], events = [], placements = [], launches = [], pendingLaunch = [], reports = [];
+  let daemonStarts = 0;
   const live = {
     runToken: 0, busy: false, waiting: false, login: false, batch: null,
     bridgeFolder: 'C:/test', agentPaths: { run: 'run', profile: 'profile', out: 'out' },
@@ -95,14 +96,17 @@ function panel(h, options = {}) {
       return later(() => cb(JSON.stringify(resultMode === 'placeError' ? { ok: false, error: 'docChanged' } : { ok: true, embedded: true })));
     }
     if (script.startsWith('VB.restoreBatchNotes')) return later(() => cb(h.VB.restoreBatchNotes()));
-    if (script.startsWith('VB.daemonStatus')) return later(() => cb(JSON.stringify({ state: 'ready', workers: 2, port: 9999, token: 'test' })));
-    if (script.startsWith('VB.agentStart(\'daemon-start\'')) return later(() => cb('started'));
+    if (script.startsWith('VB.daemonStatus')) return later(() => cb(JSON.stringify(options.daemonStatus ? options.daemonStatus() : { state: 'ready', workers: 2, port: 9999, token: 'test' })));
+    if (script.startsWith('VB.agentStart(\'daemon-start\'')) { daemonStarts++; return later(() => cb('started')); }
     throw Error('unexpected host call: ' + script);
   };
   class XMLHttpRequest {
     open() {} setRequestHeader() {}
     send() {
-      later(() => { this.status = options.daemonFallback ? 500 : 202; this.onload(); });
+      later(() => {
+        const r = options.xhr ? options.xhr() : { status: options.daemonFallback ? 500 : 202 };
+        this.status = r.status; this.responseText = r.responseText || ''; this.onload();
+      });
     }
   }
   const compiled = stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-batch.ts'), 'utf8'))
@@ -112,13 +116,13 @@ function panel(h, options = {}) {
   const react = { useEffect: (fn) => fn(), useMemo: (fn) => fn(), useRef: (v) => ({ current: v }), useCallback: (fn) => fn };
   vm.runInNewContext(compiled, {
     module, exports: module.exports, window: {}, XMLHttpRequest,
-    setTimeout: later, clearTimeout() {}, Date, console, ...react,
+    setTimeout: later, clearTimeout() {}, Date: options.Date || Date, console, ...react,
     useCore: () => ({ actions }),
     useHost: () => ({ hostOk: true, evalJsx, parseResult: (s) => JSON.parse(s), friendlyError: (s) => s }),
     recordBugReport: (stage, code) => reports.push({ stage, code }),
   });
   const hook = module.exports.useBatch();
-  return { hook, live, history, events, placements, launches, pendingLaunch, reports, setMode: (m) => { resultMode = m; } };
+  return { hook, live, history, events, placements, launches, pendingLaunch, reports, setMode: (m) => { resultMode = m; }, daemonStarts: () => daemonStarts };
 }
 
 function item(left, top, width, height) { return { box: { left, top, width, height } }; }
@@ -149,6 +153,32 @@ for (const warm of [false, true]) {
   assert.equal(p.events.filter((e) => e.name === 'batch:finished').length, 3);
   assert.equal(p.launches.length, warm ? 5 : 5); // warm fallback or cold launches
   console.log('ok single, multi, consecutive: warm=' + warm + (warm ? ' (daemon fallback)' : ''));
+}
+
+{
+  // A Warm Chrome on old code whose restart never completes: the items fail once with a clear
+  // message, nothing re-arms (flush() throws on an endless timer loop), no per-item run.js.
+  let clock = Date.now();
+  class FakeDate extends Date { static now() { return clock += 5000; } }
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  let stale = false, posts = 0;
+  const p = panel(h, {
+    warm: true, Date: FakeDate,
+    daemonStatus: () => stale ? { state: 'stale', codeUpdated: true, pid: 7 } : { state: 'ready', workers: 2, port: 9999, token: 'test' },
+    xhr: () => { posts++; if (stale !== null) stale = true; return stale ? { status: 503, responseText: '{"state":"error","stale":true}' } : { status: 202 }; },
+  });
+  run(p);
+  const failed = p.history.filter((v) => v.type === 'batchFailed' && v.name.startsWith('#'));
+  assert.deepEqual(failed.map((v) => v.detail), ['statusWarmRestartFailed', 'statusWarmRestartFailed']);
+  assert.equal(summary(p).success, false);
+  assert.equal(p.launches.length, 0, 'no per-item run.js while Warm Chrome owns the profile');
+  assert.equal(posts, 2, 'each item posted once; held items were not re-posted');
+  assert(p.daemonStarts() >= 2 && p.daemonStarts() <= 24, 'daemon-start re-sent about every 15 s: ' + p.daemonStarts());
+  // The next batch starts clean: a restarted daemon serves it.
+  stale = null;
+  run(p);
+  assert.equal(summary(p).success, true, 'staleFailed is reset at batch start');
+  console.log('ok a stale Warm Chrome that never restarts fails the batch once, without re-arming');
 }
 
 for (const mode of ['agentError', 'placeError', 'launchError']) {
@@ -267,16 +297,18 @@ for (const warm of [false, true]) {
   const DOWNLOAD = 'https://vectorizer.ai/images/abc123/download?format=svg';
   const paused = (code, headers, extra) => Object.assign({ requestId: 'r1', resourceType: 'Document', request: { url: DOWNLOAD }, responseStatusCode: code, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) }, extra);
 
-  function fakeRun(ev, body) {
+  // host: where the site redirects this profile (a pt profile lands on pt.vectorizer.ai).
+  function fakeRun(ev, body, host = 'https://vectorizer.ai') {
     const client = new EventEmitter();
     client.calls = [];
     client.send = async (method) => { client.calls.push(method); return method === 'Fetch.getResponseBody' ? body : {}; };
     client.detach = () => {};
     let url = 'about:blank';
+    const gotos = [];
     const page = {
       target: () => ({ createCDPSession: async () => client }),
       on() {}, removeListener() {}, removeAllListeners() {}, screenshot: async () => {},
-      goto: async (u) => { url = u; }, url: () => url,
+      goto: async (u) => { gotos.push(u); url = u.replace('https://vectorizer.ai', host); }, url: () => url,
       waitForSelector: async () => {}, $: async () => ({ uploadFile: async () => {} }),
       // The progress wait resolves; the login watcher only fires if the page really moved.
       waitForFunction: (fn) => String(fn).includes('App-Progress-Dialog') ? Promise.resolve() : new Promise(() => {}),
@@ -291,7 +323,7 @@ for (const warm of [false, true]) {
     };
     const statusPath = path.join(temp, 'agent-status-' + Math.random().toString(36).slice(2) + '.json');
     return runJob({ png, out: path.join(temp, 'out'), profile: temp, statusPath, work: path.join(temp, 'none'), browser: {}, page })
-      .then(result => ({ result, calls: client.calls, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')) }));
+      .then(result => ({ result, calls: client.calls, gotos, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')) }));
   }
 
   try {
@@ -320,17 +352,30 @@ for (const warm of [false, true]) {
     // CDP urlPattern: * matches any run of characters, ? one character.
     const glob = (pattern, url) => new RegExp('^' + pattern.split('*').map(part => part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\?/g, '.')).join('.*') + '$').test(url);
     assert(glob(DOWNLOAD_PATTERN, DOWNLOAD));
-    for (const icon of ['https://vectorizer.ai/static/images/download.svg', 'https://vectorizer.ai/assets/icons/download-icon.png', 'https://cdn.vectorizer.ai/images/x/download.svg']) {
-      assert(!glob(DOWNLOAD_PATTERN, icon), 'icon matched the download pattern: ' + icon);
+    assert(glob(DOWNLOAD_PATTERN, 'https://pt.vectorizer.ai/images/1796317353129-abc/download?format=svg'), 'locale subdomain download must match');
+    for (const icon of ['https://vectorizer.ai/cf/vai/images/download-white_f8ca4e128f300e1b71d929e94aed67cb.svg', 'https://pt.vectorizer.ai/cf/vai/images/download-white_f8ca4e128f300e1b71d929e94aed67cb.svg', 'https://vectorizer.ai/static/images/download.svg', 'https://vectorizer.ai/assets/icons/download-icon.png', 'https://example.com/images/x/download']) {
+      assert(!glob(DOWNLOAD_PATTERN, icon), 'icon or foreign URL matched the download pattern: ' + icon);
     }
     const settled = [];
     const calls = [];
     const handler = downloadHandler({ send: async (m) => { calls.push(m); return {}; } }, path.join(temp, 'x.svg'), r => settled.push(r));
     await handler(paused(200, { 'Content-Type': 'image/svg+xml' }, { resourceType: 'Image', request: { url: 'https://vectorizer.ai/images/icons/download.svg' } }));
     await handler(paused(302, { Location: 'https://vectorizer.ai/images/abc123/download?signed=1' }));
-    assert.deepEqual(settled, [], 'an image or a non-login redirect must not end the wait');
-    assert.deepEqual(calls, ['Fetch.continueRequest', 'Fetch.continueRequest']);
-    console.log('ok download pattern skips the site icon and other redirects keep waiting');
+    // Matches the glob, but it is not vectorizer.ai: passed on untouched, never captured.
+    await handler(paused(200, { 'Content-Type': 'image/svg+xml' }, { request: { url: 'https://evilvectorizer.ai/images/abc/download' } }));
+    assert.deepEqual(settled, [], 'an image, a non-login redirect or a foreign host must not end the wait');
+    assert.deepEqual(calls, ['Fetch.continueRequest', 'Fetch.continueRequest', 'Fetch.continueRequest']);
+    console.log('ok download pattern skips the site icon and foreign hosts, and other redirects keep waiting');
+
+    const PT = 'https://pt.vectorizer.ai/images/1796317353129-abc/download?format=svg';
+    const ptGood = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }, { request: { url: PT } }), { body: svg, base64Encoded: false }, 'https://pt.vectorizer.ai');
+    assert.equal(ptGood.result.state, 'done', JSON.stringify(ptGood.result));
+    assert.equal(fs.readFileSync(ptGood.result.svgPath, 'utf8'), svg);
+    assert(ptGood.gotos.includes('https://pt.vectorizer.ai/images/abc123'), 'the result page stays on the locale host: ' + ptGood.gotos.join(' '));
+    const ptLogin = await fakeRun(paused(303, { Location: '/pricing' }, { request: { url: PT } }), undefined, 'https://pt.vectorizer.ai');
+    assert.equal(ptLogin.result.state, 'loginRequired', JSON.stringify(ptLogin.result));
+    assert(!ptLogin.calls.includes('Fetch.fulfillRequest'));
+    console.log('ok pt.vectorizer.ai download is captured and its 303 to /pricing ends as loginRequired');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

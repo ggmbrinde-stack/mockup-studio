@@ -3,7 +3,7 @@ import { useCore } from "../context/core-context";
 import { hostBridge, setHostOk, getCS, useHost } from "../hooks/use-host";
 import { isFreshUpdateCheck, updateCheckDisplay, updateRunStatus } from "../lib/update-check-display";
 import { recordBugReport } from "../lib/bug-report";
-import { startSignIn } from "../lib/sign-in-handover";
+import { startSignIn, checkSignIn } from "../lib/sign-in-handover";
 
 /* The host scripts are loaded once per panel, whatever React does with its effects. */
 let booted = false;
@@ -17,6 +17,8 @@ export function useVectorizer() {
   const daemonPollTimerRef = useRef<any>(null);
   const updatePollTimerRef = useRef<any>(null);
   const updateTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const updateStartTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const updateSeenRef = useRef(false);
   const updateRequestRef = useRef("");
   const updateConfirmArmedRef = useRef(false);
   const updateConfirmTimerRef = useRef<any>(null);
@@ -24,7 +26,8 @@ export function useVectorizer() {
   const restoreConfirmRef = useRef("");
   const checkStartedAtRef = useRef(0);
   const signRequest = useRef<ReturnType<typeof startSignIn> | null>(null);
-  useEffect(() => () => signRequest.current?.cancel(), []);
+  const checkRequest = useRef<ReturnType<typeof checkSignIn> | null>(null);
+  useEffect(() => () => { signRequest.current?.cancel(); checkRequest.current?.cancel(); }, []);
   useEffect(() => () => {
     clearTimeout(updatePollTimerRef.current);
     clearTimeout(updateTimeoutRef.current);
@@ -123,15 +126,20 @@ export function useVectorizer() {
     } else if (s.state === "loginClosed") {
       signRequest.current = null;
       actions.setState({ login: false, loginKind: "" });
-      actions.setStatus(actions.t("statusSignInClosed"));
+      actions.setStatus(actions.t("statusSignInChecking"));
       actions.setDetail("");
-      actions.addHistory("signedIn", "", true, "");
+      checkRequest.current?.cancel();
+      checkRequest.current = checkSignIn(evalJsx, (result) => {
+        checkRequest.current = null;
+        actions.setStatus(actions.t(result === "signedIn" ? "statusSignedIn" : result === "signedOut" ? "statusNotSignedIn" : "statusSignInUnknown"));
+        if (result === "signedIn") actions.addHistory("signedIn", "", true, "");
+      });
     } else if (s.state === "error") {
       signRequest.current = null;
       actions.setState({ login: false, loginKind: "" });
       actions.setStatus(actions.t("statusAgentError") + " " + (s.message || ""));
     }
-  }, [actions]);
+  }, [actions, evalJsx]);
 
   const placeSvg = useCallback((svgPath: string) => {
     const u = live.current.union;
@@ -296,7 +304,7 @@ export function useVectorizer() {
             actions.log("Warm daemon start failed: " + started);
             actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "error" } }));
           } else {
-            actions.log("Warm Chrome starting… (workers=" + want + ")");
+            actions.log(r && r.codeUpdated ? "Warm Chrome restarted: code updated" : "Warm Chrome starting… (workers=" + want + ")");
             setTimeout(refreshDaemonStatus, 1500);
             setTimeout(refreshDaemonStatus, 5000);
             setTimeout(refreshDaemonStatus, 10000);
@@ -398,6 +406,7 @@ export function useVectorizer() {
     updateRequestRef.current = "";
     clearTimeout(updatePollTimerRef.current);
     clearTimeout(updateTimeoutRef.current);
+    clearTimeout(updateStartTimerRef.current);
     renderUpdate(result);
   }, [renderUpdate]);
 
@@ -411,7 +420,7 @@ export function useVectorizer() {
           finishUpdate(r);
           return;
         }
-        if (r?.state) renderUpdate(r);
+        if (r?.state) { updateSeenRef.current = true; renderUpdate(r); }
         pollUpdate(id);
       });
     }, 1000);
@@ -420,8 +429,11 @@ export function useVectorizer() {
   const startUpdate = useCallback((action: string, channel = "stable", targetId = "") => {
     if (!hostBridge.hostOk) { actions.showError(actions.t("errorHost")); return; }
     if (updateRequestRef.current || live.current.update.needsRestart) return;
+    const cur = live.current;
+    if (action !== "check" && (cur.busy || cur.waiting || cur.batch)) { actions.showError(actions.t("updateFinishFirst")); return; }
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     updateRequestRef.current = id;
+    updateSeenRef.current = false;
     if (action === "check") checkStartedAtRef.current = Date.now();
     renderUpdate(action === "check"
       ? { state: "checking", current: actions.extensionVersion(), time: checkStartedAtRef.current, channel }
@@ -429,6 +441,12 @@ export function useVectorizer() {
     updateTimeoutRef.current = setTimeout(() => {
       if (updateRequestRef.current === id) finishUpdate({ state: "timeout" });
     }, 180000);
+    /* A dead launcher never writes a status file: fail fast instead of waiting out the 180 s. */
+    if (action !== "check") {
+      updateStartTimerRef.current = setTimeout(() => {
+        if (updateRequestRef.current === id && !updateSeenRef.current) finishUpdate({ state: "error", message: actions.t("updateNotStarted") });
+      }, 20000);
+    }
     pollUpdate(id);
     evalJsx(`VB.startUpdate(${JSON.stringify(action)}, ${JSON.stringify(channel)}, ${JSON.stringify(targetId)}, ${JSON.stringify(id)})`, (res: any) => {
       if (updateRequestRef.current !== id) return;

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCore } from "../context/core-context";
-import { startSignIn } from "../lib/sign-in-handover";
+import { startSignIn, checkSignIn } from "../lib/sign-in-handover";
 
 const KEY = "vb_setup_done";
 const TOTAL = 2;
-type SignState = "idle" | "waiting" | "success" | "failed";
+/* "unknown": the sign-in check could not tell; the user may continue, with a warning. */
+type SignState = "idle" | "waiting" | "success" | "failed" | "unknown";
 
 export function SetupWizard() {
   const { state, actions } = useCore();
@@ -18,6 +19,7 @@ export function SetupWizard() {
   const signInitRef = useRef(false);
   const autoRef = useRef({ tried: false, busy: false, timer: null as any });
   const signRequest = useRef<ReturnType<typeof startSignIn> | null>(null);
+  const checkRequest = useRef<ReturnType<typeof checkSignIn> | null>(null);
   const signGeneration = useRef(0);
 
   const isDone = useCallback((): boolean => {
@@ -34,6 +36,8 @@ export function SetupWizard() {
     signGeneration.current++;
     signRequest.current?.cancel();
     signRequest.current = null;
+    checkRequest.current?.cancel();
+    checkRequest.current = null;
     if (autoRef.current.timer) { try { clearTimeout(autoRef.current.timer); } catch { } autoRef.current.timer = null; }
   }, []);
 
@@ -59,6 +63,25 @@ export function SetupWizard() {
     setSignState("failed");
   }, [actions]);
 
+  /* A closed window or a finished autologin is not proof of a session: ask the profile. */
+  const verifySignIn = useCallback(() => {
+    const bridge = (window as any).VBPanel?.bridge;
+    if (!bridge?.hostOk) { signFail("no host"); return; }
+    const generation = signGeneration.current;
+    signRequest.current = null;
+    autoRef.current.busy = true;
+    setSignText(actions.t("statusSignInChecking"));
+    setSignState("waiting");
+    checkRequest.current = checkSignIn(bridge.evalJsx, (result) => {
+      if (signGeneration.current !== generation) return;
+      checkRequest.current = null;
+      autoRef.current.busy = false;
+      if (result === "signedIn") { signSuccess(); return; }
+      setSignText(actions.t(result === "signedOut" ? "statusNotSignedIn" : "statusSignInUnknown"));
+      setSignState(result === "signedOut" ? "failed" : "unknown");
+    });
+  }, [actions, signFail, signSuccess]);
+
   /* One poll loop for both paths: the agent status file reports loginWindow/loginClosed
      for a manual sign-in and the autologin run for the studio account. */
   const pollSignIn = useCallback((attempt: number) => {
@@ -74,7 +97,7 @@ export function SetupWizard() {
         let st: any = null;
         try { st = JSON.parse(txt); } catch { st = null; }
         const stateStr = (st && st.state) ? String(st.state) : "";
-        if (stateStr === "done" || stateStr === "loginClosed") { signSuccess(); return; }
+        if (stateStr === "done" || stateStr === "loginClosed") { verifySignIn(); return; }
         if (stateStr === "loginRequired" || stateStr === "error") {
           signFail(stateStr === "error" && st && st.message ? String(st.message) : "");
           return;
@@ -82,7 +105,7 @@ export function SetupWizard() {
         pollSignIn(attempt + 1);
       });
     }, 700);
-  }, [clearTimer, signFail, signSuccess]);
+  }, [clearTimer, signFail, verifySignIn]);
 
   const beginSignIn = useCallback((mode: "login" | "autologin") => {
     if (autoRef.current.busy) return;
@@ -281,8 +304,8 @@ export function SetupWizard() {
             {signState === "waiting" && (
               <button type="button" className="btn small" id="setupCancelSignInBtn" onClick={cancelSignIn}>{t("cancel")}</button>
             )}
-            {signState === "failed" && (
-              <button type="button" className="btn small primary" id="setupRetrySignInBtn" onClick={retrySignIn}>{t("setupRetry")}</button>
+            {(signState === "failed" || signState === "unknown") && (
+              <button type="button" className="btn small primary" id="setupRetrySignInBtn" onClick={signState === "unknown" ? verifySignIn : retrySignIn}>{t("setupRetry")}</button>
             )}
           </div>
           <div className="hint setupSignStatus" id="setupSignInStatus" role="status" aria-live="polite">{signText}</div>
@@ -303,7 +326,7 @@ export function SetupWizard() {
             <button type="button" className="btn primary" id="setupNextBtn" onClick={() => setStep(2)}>{t("setupGetStarted")}</button>
           )}
           {step === 2 && (
-            <button type="button" className="btn primary" id="setupNextBtn" onClick={() => setStep(3)}>{t("setupContinue")}</button>
+            <button type="button" className="btn primary" id="setupNextBtn" disabled={signState === "waiting"} onClick={() => setStep(3)}>{t("setupContinue")}</button>
           )}
           {step === 3 && (
             <>
