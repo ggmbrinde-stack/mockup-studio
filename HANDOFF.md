@@ -7,11 +7,15 @@ Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are
 
 - Committed `e37aec3` on `experimental` (Warm Chrome fingerprint restart, sign-in check, per-launch logs,
   update refusals while vectorizing/for older versions, early updater status, Vectorize paused during an
-  update). Reviewer approved; user tested item 6 (panel refuses Update during a batch). Not pushed.
-- CMD `C087127B…7ECA1` (63 files) synced to the installed copy and, at the user's request, copied to the
-  colleague-facing `C:\Users\User\Drime\Drime\Instaladores` (exception to stable-only; LEIA-ME.txt
-  updated; old CMD 368B9F93… backed up in the session scratchpad). It still reports 3.0.7: release 3.0.8
-  from `main` next so the stable updater can deliver it.
+  update). Reviewer approved; user tested item 6 (panel refuses Update during a batch).
+- **Released 3.0.8:** `22606ac` (version bump, Commits channel hidden behind the owner opt-in
+  `vb_commits_channel`, Alt+click the Updates title; version-proof installer tests). `main` = `experimental`
+  = tag `3.0.8` = GitHub release (Latest) with `mockup-studio-3.0.8.zip` (23729b0b…) and the CMD
+  `0CBFD0C8…13EF5D`. Live 3.0.7 → 3.0.8 updater check and apply passed on a disposable copy.
+- Drime `C:\Users\User\Drime\Drime\Instaladores` holds the 3.0.8 CMD; LEIA-ME.txt updated (old CMD
+  368B9F93… backed up in the session scratchpad). Installed copy is 3.0.8 in parity.
+- Not verified: in-panel update + restart on a real install, a colleague PC, a 3.0.8 What's new card
+  (none exists since 3.0.2).
 - Later: gate the Warm Chrome toggle and sign-in check during an update (Reviewer nit).
 
 ## Current state (checked 2026-12-03)

@@ -117,6 +117,7 @@ export const pt = {
   updateConfirm: "Confirmar atualização?",
   restorePrevious: "Restaurar versão anterior",
 
+  settingsBack: "Voltar",
   settings: "Ajustes",
   warmDaemon: "Chrome aquecido (mais rápido)",
   warmDaemonOff: "Chrome aquecido: desligado",

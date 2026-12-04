@@ -1,4 +1,4 @@
-import { useEffect, useCallback } from "react";
+import { useEffect, useCallback, useState } from "react";
 import { Toaster } from "@/components/ui/toaster";
 import { CoreProvider, useCore } from "@/context/core-context";
 import { useHost } from "@/hooks/use-host";
@@ -144,21 +144,42 @@ function Panel() {
   useVectorizer();
   const { state, actions } = useCore();
   const mode = actions.layoutMode();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    setTimeout(() => document.getElementById("settingsBtn")?.focus(), 0);
+  }, []);
+  useEffect(() => {
+    if (!settingsOpen) return;
+    document.getElementById("settingsBackBtn")?.focus();
+    const onKey = (ev: KeyboardEvent) => { if (ev.key === "Escape" && !ev.defaultPrevented) closeSettings(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen, closeSettings]);
 
   return (
     <div className={"app mode-" + mode} data-mode={mode}>
-      <UpdateBanner />
-      <Header />
-      <StatusBar />
-      <VectorizeButton />
-      <Actions />
-      <div id="lastExport" className="hint"></div>
-      <SettingsAccordion />
-      <MagnificPanel />
-      <BugReports />
-      <HistoryPanel />
-      <LogPanel />
-      <UpdatesPanel />
+      {/* Both views stay mounted so state, ids and the log survive opening and closing settings. */}
+      <div id="mainView" hidden={settingsOpen}>
+        <UpdateBanner />
+        <Header onOpenSettings={() => setSettingsOpen(true)} />
+        <StatusBar />
+        <VectorizeButton />
+        <Actions />
+        <div id="lastExport" className="hint"></div>
+        <MagnificPanel />
+        <HistoryPanel />
+      </div>
+      <section id="settingsView" aria-label={actions.t("settings")} hidden={!settingsOpen}>
+        <div className="toolbar">
+          <button id="settingsBackBtn" className="btn small" type="button" onClick={closeSettings}>← {actions.t("settingsBack")}</button>
+          <div className="title">{actions.t("settings")}</div>
+        </div>
+        <SettingsAccordion />
+        <UpdatesPanel />
+        <BugReports />
+        <LogPanel />
+      </section>
       <footer className="appFooter">
         <div className="version" id="versionText">
           <span>{actions.t("appTitle") + (state._appVersion ? " v" + state._appVersion : "")}</span>

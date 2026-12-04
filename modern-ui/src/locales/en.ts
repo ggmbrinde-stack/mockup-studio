@@ -118,6 +118,7 @@ export const en = {
   restorePrevious: "Restore previous version",
 
   settings: "Settings",
+  settingsBack: "Back",
   warmDaemon: "Warm Chrome (faster runs)",
   warmDaemonOff: "Warm Chrome: off",
   warmDaemonStarting: "Warm Chrome: starting…",
