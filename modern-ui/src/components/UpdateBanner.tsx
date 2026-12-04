@@ -1,9 +1,14 @@
+import { useState } from "react";
 import { useCore } from "../context/core-context";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 
 export function UpdateBanner() {
   const { state, actions } = useCore();
   const u = state.update;
+  const [open, setOpen] = useState(false);
   const selected = u.targets.find(t => t.id === u.selectedId);
+  const batchLive = !!(state.busy || state.waiting || state.batch);
+  const ver = selected ? selected.version + (selected.commit ? " · " + selected.commit.slice(0, 10) : "") : "";
   if (state._updateDismissed) return null;
   let text = "";
   let showButton = false;
@@ -23,9 +28,9 @@ export function UpdateBanner() {
           className="btn primary"
           type="button"
           disabled={u.downloading}
-          onClick={() => (window as any).VBPanel?.vectorizer?.armOrApplyUpdate?.(u.channel, u.selectedId)}
+          onClick={() => setOpen(true)}
         >
-          {u.available && state.updateArmed ? actions.t("updateConfirm") : actions.t("updateBannerBtn")}
+          {actions.t("updateBannerBtn").replace("{version}", ver)}
         </button>
       )}
       <button
@@ -40,6 +45,23 @@ export function UpdateBanner() {
       >
         &#x2715;
       </button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{actions.t("updateDialogTitle").replace("{version}", ver)}</DialogTitle>
+            <DialogDescription>{actions.t("updateDialogWarn")}</DialogDescription>
+          </DialogHeader>
+          <div className="hint" id="updateDialogNotes">{u.notes || actions.t("updateNoNotes")}</div>
+          {batchLive && <div className="hint">{actions.t("updateFinishFirst")}</div>}
+          <DialogFooter>
+            <button className="btn small" type="button" onClick={() => setOpen(false)}>{actions.t("cancel")}</button>
+            <button id="updateDialogGo" className="btn primary" type="button" disabled={batchLive || u.downloading}
+              onClick={() => { setOpen(false); (window as any).VBPanel?.vectorizer?.startUpdate?.("apply", u.channel, u.selectedId); }}>
+              {actions.t("updateDialogGo")}
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

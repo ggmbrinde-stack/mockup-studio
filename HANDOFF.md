@@ -17,6 +17,12 @@ Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are
 - Not verified: in-panel update + restart on a real install, a colleague PC, a 3.0.8 What's new card
   (none exists since 3.0.2).
 - Later: gate the Warm Chrome toggle and sign-in check during an update (Reviewer nit).
+- **After 3.0.8 (on `experimental`):** settings view behind ⚙ (`9b48ff8`); installer/updater plan items
+  1-5 and 7-8 (one-key install, Repair after Check, PlayerDebugMode check, keep-5 backups, Restore hint,
+  "Update to vX" dialog, dated restore points). Reviewer approved; all four installer/updater suites 0;
+  user tested in Illustrator. Keep-5 starts with the first update applied after this build is installed.
+  Reviewer lows for later: half-deleted backup orphan (L1), stale restore list after an update (L2),
+  "Update to v" label during a restore download (L3). Plan item 9 (remember owner channel) skipped.
 
 ## Current state (checked 2026-12-03)
 

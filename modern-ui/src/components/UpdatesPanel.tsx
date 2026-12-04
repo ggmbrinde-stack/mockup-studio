@@ -1,7 +1,7 @@
 import { useCore } from "../context/core-context";
 import { useState } from "react";
 import { commitsChannelEnabled, setCommitsChannelEnabled } from "../lib/update-channel";
-import { isOlderStableTarget, isTargetInstalled } from "../lib/update-check-display";
+import { backupLabel, isOlderStableTarget, isTargetInstalled } from "../lib/update-check-display";
 
 export function UpdatesPanel() {
   const { state, actions } = useCore();
@@ -81,7 +81,7 @@ export function UpdatesPanel() {
         <label htmlFor="updateBackup">{actions.t("updatesRestorePoint")}</label>
         <select id="updateBackup" value={u.selectedBackup} disabled={controlsDisabled} onChange={e => actions.setState({ update: { ...u, selectedBackup: e.target.value } })}>
           {u.backups.map(b => <option key={b.id} value={b.id} disabled={!b.valid}>
-            {b.valid ? b.version + (b.commit ? " · " + b.commit.slice(0, 10) : " · " + actions.t("updatesUnknownCommit")) + " · " + b.id
+            {b.valid ? backupLabel(b) + (b.commit ? " · " + b.commit.slice(0, 10) : "")
               : b.id + " · " + actions.t("updatesInvalidBackup") + ": " + b.reason}
           </option>)}
         </select>

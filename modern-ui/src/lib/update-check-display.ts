@@ -57,3 +57,13 @@ export function updateCheckDisplay(
     notes: raw ? "v" + latest.replace(/^v/i, "") + " - " + raw.replace(/[\r\n]+/g, " \u2022 ") : "",
   };
 }
+
+/* Restore-point label: version plus the local date/time parsed from the backup id
+   (<version>-<ISO stamp with : and . replaced by ->, UTC). Falls back to the id. */
+export function backupLabel(b: { id: string; version?: string }): string {
+  const m = /^(.*?)-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-\d+Z$/.exec(b.id);
+  if (!m) return (b.version || "") + " · " + b.id;
+  const d = new Date(m[2] + "T" + m[3] + ":" + m[4] + ":" + m[5] + "Z");
+  const p = (n: number) => String(n).padStart(2, "0");
+  return (b.version || m[1]) + " · " + d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}

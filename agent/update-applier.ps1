@@ -70,12 +70,29 @@ function Remove-PartialBackup([string]$backupPath) {
     throw 'Unsafe partial backup path.'
   }
   if (-not (Test-Path -LiteralPath $partialPath)) { return }
-  $entry = Get-Item -LiteralPath $partialPath -Force
-  if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Partial backup is not a plain directory.' }
-  foreach ($nested in (Get-ChildItem -LiteralPath $partialPath -Force -Recurse)) {
-    if ($nested.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Partial backup contains a link; review it manually.' }
+  Remove-PlainDir $partialPath
+}
+function Remove-PlainDir([string]$dir) {
+  $entry = Get-Item -LiteralPath $dir -Force
+  if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Not a plain directory: $dir" }
+  foreach ($nested in (Get-ChildItem -LiteralPath $dir -Force -Recurse)) {
+    if ($nested.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Contains a link; review it manually: $dir" }
   }
-  Remove-Item -LiteralPath $partialPath -Recurse -Force -ErrorAction Stop
+  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop
+}
+# Keeps the newest 5 updater backups by creation time. The backup just made and the one being restored
+# from are never removed. Only folders with an updater manifest count (not backups\installer).
+function Remove-OldBackups {
+  $store = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Backup))
+  $keep = @([IO.Path]::GetFullPath($Backup).TrimEnd('\'))
+  if ($Mode -eq 'restore') { $keep += [IO.Path]::GetFullPath($Source).TrimEnd('\') }
+  $all = @(Get-ChildItem -LiteralPath $store -Directory -Force | Where-Object {
+    -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.Name -notlike '*.partial' -and
+    (Test-Path -LiteralPath (Join-Path $_.FullName 'updater-backup.json')) } | Sort-Object CreationTimeUtc -Descending)
+  foreach ($old in @($all | Select-Object -Skip 5)) {
+    if ($keep -contains $old.FullName.TrimEnd('\')) { continue }
+    try { Remove-PlainDir $old.FullName } catch { }
+  }
 }
 $lock = $null; $backupReady = $false; $liveTouched = $false; $rolledBack = $false; $rollbackError = ''
 $partialOwned = $false; $partialCleanupError = ''; $partial = ''
@@ -129,6 +146,8 @@ try {
     if ($info.commit -ne $Commit) { throw 'Installed commit identity does not match.' }
   }
   Write-Status @{ state=$(if ($Mode -eq 'restore') {'restored'} else {'done'}); version=$Version; targetId=$TargetId; commit=$Commit; previous=$Previous; backup=$Backup; restart=$true }
+  # Prune only after success; a failed prune never fails an update that already finished.
+  try { Remove-OldBackups } catch { }
 } catch {
   $message = $_.Exception.Message
   if ($partialOwned) { try { Remove-PartialBackup $Backup } catch { $partialCleanupError = $_.Exception.Message } }

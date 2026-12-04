@@ -205,11 +205,24 @@ function Save-Backup([switch]$AllowInvalid) {
     }
     if ((Invoke-Manifest $node 'verify' $pending) -ne 0) { throw 'The copied backup did not pass integrity verification.' }
     Move-Item -LiteralPath $pending -Destination (Join-Path $backups $name)
+    $script:LastBackupName = $name
     if ($reference -eq 'snapshot') { Write-Warning 'Backup file hashes and required files passed, but the older source build has no trusted reference for a full integrity comparison.' }
     Write-Host "Saved backup: $name (source: $reference)"
     return 0
   } finally { if (Test-Path -LiteralPath $pending) { Clean-Tree $pending $backups } }
 }
+# Keeps the newest 5 installer backups by creation time; the ones named in $Keep are never removed.
+# Called only after a successful backup or restore.
+function Remove-OldBackups([string[]]$Keep) {
+  $all = @(Get-ChildItem -LiteralPath $backups -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+    $_.Name -notlike '.pending-*' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'installer-backup.json')) } |
+    Sort-Object CreationTimeUtc -Descending)
+  foreach ($old in @($all | Select-Object -Skip 5)) {
+    if ($Keep -contains $old.Name) { continue }
+    try { Clean-Tree $old.FullName $backups } catch { Write-Warning "Old backup kept: $($old.Name)" }
+  }
+}
+$script:LastBackupName = ''
 $mutationLock = $null
 $actionLog = $false
 try {
@@ -295,6 +308,18 @@ try {
           finally { $env:MS_AGENT_CHECK_DIR = $previousCheckDir }
         } else { $issues += 'Puppeteer missing.' }
       }
+      # Read only. install.ps1 sets PlayerDebugMode=1 for these CSXS versions; without it CEP hides the panel.
+      $debugOff = @('9','10','11','12','13','14','15','16' | Where-Object {
+        [string](Get-ItemProperty -LiteralPath "HKCU:\Software\Adobe\CSXS.$_" -Name PlayerDebugMode -ErrorAction SilentlyContinue).PlayerDebugMode -ne '1' })
+      if ($debugOff.Count) { $issues += 'CEP debug mode (PlayerDebugMode) is off for CSXS ' + ($debugOff -join ', ') + '; Illustrator may hide the panel. Repair turns it on.' }
+      else { Write-Host 'CEP debug mode: on for CSXS 9-16' }
+      $daemonInfo = Join-Path $work 'agent-daemon.json'
+      if (Test-Path -LiteralPath $daemonInfo) {
+        try {
+          $daemonPid = [int](Get-Content -LiteralPath $daemonInfo -Raw | ConvertFrom-Json).pid
+          if ($daemonPid -gt 0 -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) { Write-Host "Warm Chrome: running (agent PID $daemonPid). Install, Repair and Restore stop it first." }
+        } catch { }
+      }
       foreach ($issue in $issues) { Write-Host "PROBLEM: $issue" }
       if (-not $issues.Count) { Write-Host 'Healthy: required files and dependencies are present.' }
       else { exit 2 }
@@ -310,7 +335,11 @@ try {
       break
     }
     'WaitAgent' { Check-Agent-Exit; break }
-    'Backup' { $result = Save-Backup -AllowInvalid:$AllowInvalidSource; exit $result }
+    'Backup' {
+      $result = Save-Backup -AllowInvalid:$AllowInvalidSource
+      if ($result -eq 0 -and $script:LastBackupName) { Remove-OldBackups @($script:LastBackupName) }
+      exit $result
+    }
     'Restore' {
       Recover-Interrupted
       if ($BackupId -notmatch '^[A-Za-z0-9._-]+$' -or $BackupId.StartsWith('.')) { throw 'Invalid backup selection.' }
@@ -346,6 +375,7 @@ try {
           throw
         }
         Write-Host "Restored: v$($placed.Version), build $($placed.Build). Restart Illustrator."
+        Remove-OldBackups @($script:LastBackupName, $BackupId)
       } finally {
         if (-not $committed -and (Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $dest)) { Move-Item -LiteralPath $old -Destination $dest }
         if (Test-Path -LiteralPath $stage) { Clean-Tree $stage $extRoot }

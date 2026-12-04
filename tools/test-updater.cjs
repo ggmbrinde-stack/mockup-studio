@@ -277,10 +277,19 @@ fs.readFileSync = function (p, ...rest) {
   assert.equal(updater.installedIdentity(dest).version, '3.0.6');
   assert(!fs.existsSync(backup));
   fs.unlinkSync(requestLock);
+  // Six older updater backups, the installer store and a folder without a manifest: after a
+  // successful apply only the newest 5 updater backups remain, the new one included.
+  const store = path.dirname(backup), pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+  for (let i = 1; i <= 6; i++) { write(path.join(store, 'old-' + i), 'updater-backup.json', '{}'); pause(); }
+  write(path.join(store, 'installer'), 'keep.txt', 'installer store');
+  write(path.join(store, 'no-manifest'), 'keep.txt', 'not an updater backup');
   let r = shell(ps, args(src, dest, backup, status, '3.0.7', 'apply', shaA));
   if (r.status !== 0) console.error('APPLIER:', r.stderr, r.stdout, fs.existsSync(status) ? fs.readFileSync(status, 'utf8') : 'no status');
   assert.equal(r.status, 0, r.stderr || r.stdout);
   assert.equal(JSON.parse(fs.readFileSync(status)).state, 'done');
+  assert.deepEqual(fs.readdirSync(store).sort(), ['3.0.6-one', 'installer', 'no-manifest', 'old-3', 'old-4', 'old-5', 'old-6'],
+    'retention keeps the newest 5 updater backups and nothing else is touched');
+  console.log('ok retention after apply keeps the newest 5 updater backups');
   assert.equal(updater.installedIdentity(dest).commit, shaA);
   assert.equal(updater.validateBackup(backup).version, '3.0.6');
   write(backup, 'host/core.jsx', 'corrupt');

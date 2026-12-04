@@ -21,7 +21,8 @@ const work = path.join(home, 'Documents', 'VectorizerBridge');
 for (const dir of [app, home, temp, local, folder, dest, work]) fs.mkdirSync(dir, { recursive: true });
 const env = { ...process.env, APPDATA: app, USERPROFILE: home, TEMP: temp, TMP: temp, LOCALAPPDATA: local, VB_NO_UI: '1', MS_NO_PAUSE: '1' };
 const cmd = path.join(folder, 'Install-Mockup-Studio.cmd');
-fs.copyFileSync(path.join(root, 'Install-Mockup-Studio.cmd'), cmd);
+// MS_TEST_INSTALLER_CMD tests a scratch build without rewriting the shipped CMD.
+fs.copyFileSync(process.env.MS_TEST_INSTALLER_CMD || path.join(root, 'Install-Mockup-Studio.cmd'), cmd);
 for (const dir of ['CSXS', 'dist', 'css', 'host', 'js', 'modules', 'agent']) {
   fs.cpSync(path.join(root, dir), path.join(dest, dir), { recursive: true, filter: p => !p.includes('node_modules') });
 }
@@ -49,7 +50,11 @@ try {
   r = run('invalid\n0\n9\n4\nn\n7\n');
   assert.equal(r.status,0); assert(fs.readFileSync(manifest,'utf8') === originalManifest, 'invalid input/cancel left install alone');
   fs.writeFileSync(manifest, originalManifest.split(current).join(older));
-  r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Installed: v' + older) && r.out.includes('Bundled:   v' + current));
+  r = run('1\nn\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Installed: v' + older) && r.out.includes('Bundled:   v' + current));
+  assert(r.out.includes('Press Enter to install v' + current), 'older install offers the bundled build');
+  assert(r.out.includes('Repair now? (Y/n)') && fs.readFileSync(manifest,'utf8').includes(older), 'declined repair changed nothing');
+  r = run('\nn\n7\n'); assert.equal(r.status,0,r.out.slice(-1000));
+  assert(r.out.includes('Install the bundled build shown above?') && fs.readFileSync(manifest,'utf8').includes(older), 'Enter selects Install; cancel kept the install');
   fs.writeFileSync(manifest, originalManifest.split(current).join(newer));
   r = run('4\n\n7\n');
   assert.equal(r.status,1); assert(r.out.includes('newer than bundled'),r.out.slice(-1200));
@@ -82,11 +87,13 @@ try {
   } finally { holder.kill(); }
   r = run('3\n\n7\n');
   assert.equal(r.status, 0); assert(r.out.includes('No saved installer backup'));
+  assert(r.out.includes('in-panel updates are restored from the panel'), 'restore screen points to the panel store');
   const ps = process.env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
   const saved = cp.spawnSync(ps,['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(root,'tools','installer-maintenance.ps1'),'-Action','Backup'], {env,encoding:'utf8',timeout:60000});
   assert.equal(saved.status, 0, (saved.stdout||'')+(saved.stderr||''));
   fs.writeFileSync(path.join(dest, 'host','core.jsx'), 'broken');
-  r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Different from bundled build'));
+  r = run('1\nn\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Different from bundled build'));
+  assert(!r.out.includes('Press Enter to install'), 'same version: no install hint');
   r = run('3\n1\ny\n\n7\n');
   assert.equal(r.status, 0, r.out.slice(-1600));
   assert(r.out.includes('Restore complete'));
@@ -94,7 +101,7 @@ try {
   assert.equal(fs.readFileSync(path.join(work,'keep.txt'),'utf8'),'user files');
   assert(fs.readFileSync(path.join(work,'installer-log.txt'),'utf8').includes('Restored: v' + current),'persistent installer log captures the action');
   fs.rmSync(manifest);
-  r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('PROBLEM: Missing: CSXS\\manifest.xml'));
+  r = run('1\nn\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('PROBLEM: Missing: CSXS\\manifest.xml'));
   const owned=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
   const status=path.join(work,'agent-status-uninstall-test.json');
   fs.writeFileSync(status,JSON.stringify({pid:owned.pid,state:'running'}));
@@ -107,7 +114,8 @@ try {
   assert.equal(r.status,0,r.out.slice(-1200));
   assert(!fs.existsSync(dest), 'partial install removed');
   assert.equal(fs.readFileSync(path.join(work,'keep.txt'),'utf8'),'user files');
-  r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Panel is not installed.'));
+  r = run('1\nn\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Panel is not installed.'));
+  assert(r.out.includes('Press Enter to install v' + current), 'absent panel offers install');
   console.log('PASS final CMD healthy/older/newer/broken/absent checks, downgrade/concurrency guards, cancel, restore, partial uninstall; path with spaces, accents and shell characters.');
   if (!path.resolve(base).startsWith(path.resolve(os.tmpdir()) + path.sep)) throw Error('Unsafe fixture path');
   fs.rmSync(base,{recursive:true,force:true});

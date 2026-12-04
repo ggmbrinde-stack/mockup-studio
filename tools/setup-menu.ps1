@@ -19,6 +19,7 @@ $script:Items = @('Check current installation', 'Repair app', 'Restore previous 
 $script:Sel = 0
 $script:ExitCode = 0
 $script:LastActionExit = 0
+$script:RepairConfirmed = $false
 $script:Unicode = $false
 $script:Ansi = $false
 $script:PlainMode = [bool]$Plain
@@ -120,12 +121,23 @@ function Assert-NoDowngrade {
   }
 }
 
+# The bundled version when the panel is missing or older than the bundle, else ''.
+function Get-InstallOffer {
+  $installed = Get-InstalledVersion
+  $bundled = Get-BundledVersion
+  if ($bundled -eq 'unknown') { return '' }
+  if (-not $installed) { return $bundled }
+  try { if ([version]$bundled -gt [version]$installed) { return $bundled } } catch { }
+  return ''
+}
+
 function Get-Status {
   $ai = @()
   try { $ai = @(Get-Process -Name Illustrator -ErrorAction SilentlyContinue) } catch { }
   return @{
     Version = (Get-InstalledVersion)
     Illustrator = ($ai.Count -gt 0)
+    Offer = (Get-InstallOffer)
     User = $(if ($env:USERNAME) { [string]$env:USERNAME } else { 'there' })
   }
 }
@@ -157,6 +169,10 @@ function Render-Header($St) {
   Out-Line ''
   Out-Line ('  ' + $script:C.text + 'This installs or updates the panel inside Illustrator.' + $script:C.reset)
   Out-Line ('  ' + $script:C.dim + 'It takes about a minute.' + $script:C.reset)
+  if ($St.Offer) {
+    Out-Line ''
+    Out-Line ('  ' + $script:C.bold + $script:C.accent + 'Press Enter to install v' + $St.Offer + $script:C.reset)
+  }
 
   if ($St.Illustrator) {
     Out-Line ''
@@ -195,6 +211,7 @@ function Show-PlainScreen($St) {
   if ($St.Version) { Out-Line ('  Installed v' + $St.Version) } else { Out-Line '  Ready to install' }
   Out-Line ''
   Out-Line '  This installs or updates the panel inside Illustrator.'
+  if ($St.Offer) { Out-Line ('  Press Enter to install v' + $St.Offer) }
   if ($St.Illustrator) { Out-Line '  Illustrator is open. Close it first, then come back.' }
   Out-Line ''
   for ($i = 0; $i -lt $script:Items.Count; $i++) {
@@ -215,17 +232,20 @@ function Wait-Return {
   [void][Console]::ReadKey($true)
 }
 
-function Confirm-Action([string]$Question) {
+function Confirm-Action([string]$Question, [switch]$DefaultYes) {
+  $hint = if ($DefaultYes) { '(Y/n)' } else { '(y/N)' }
   if ($script:PlainMode) {
-    Out-Line ('  ' + $Question + ' (y/N) ')
+    Out-Line ('  ' + $Question + ' ' + $hint + ' ')
     $a = Read-Host
-    return (([string]$a).Trim().ToLowerInvariant() -eq 'y')
+    if ($null -eq $a) { return $false }
+    $a = ([string]$a).Trim().ToLowerInvariant()
+    return ($a -eq 'y' -or ($DefaultYes -and $a -eq ''))
   }
   Out-Line ''
-  [Console]::Write('  ' + $script:C.warn + $Question + '  (y/N) ' + $script:C.reset)
+  [Console]::Write('  ' + $script:C.warn + $Question + '  ' + $hint + ' ' + $script:C.reset)
   $k = [Console]::ReadKey($true)
   Out-Line ([string]$k.KeyChar)
-  return (([string]$k.KeyChar).ToLowerInvariant() -eq 'y')
+  return (([string]$k.KeyChar).ToLowerInvariant() -eq 'y' -or ($DefaultYes -and $k.Key -eq 'Enter'))
 }
 
 function Write-ActionHeader([string]$Title) {
@@ -301,6 +321,11 @@ function Invoke-ActionCore([int]$Index) {
     if ($ok) { $script:ExitCode = 0 }
     elseif ($script:LastActionExit -eq 2) { $script:ExitCode = 2 }
     else { $script:ExitCode = 1 }
+    if ($script:ExitCode -eq 2 -and (Confirm-Action 'Repair now?' -DefaultYes)) {
+      $script:RepairConfirmed = $true
+      Invoke-Action 1
+      return
+    }
     Wait-Return
     return
   }
@@ -310,7 +335,9 @@ function Invoke-ActionCore([int]$Index) {
     [void](Invoke-LocalScript 'installer-maintenance.ps1' @('-Action','Check'))
     Assert-NoDowngrade
     Out-Line '  The bundled build shown above will replace the panel. Artwork, SVGs, settings and signed-in profile are kept.'
-    if (-not (Confirm-Action 'Repair using this bundled build?')) { Out-Line '  Cancelled.'; return }
+    $confirmed = $script:RepairConfirmed
+    $script:RepairConfirmed = $false
+    if (-not $confirmed -and -not (Confirm-Action 'Repair using this bundled build?')) { Out-Line '  Cancelled.'; return }
     $nodeProblem = Get-NodeProblem
     if ($nodeProblem) { Show-NodeWillInstall $nodeProblem }
     $ask = Get-IllustratorArgs 'Illustrator is open. Repair anyway? You must restart it afterwards.'
@@ -324,6 +351,9 @@ function Invoke-ActionCore([int]$Index) {
 
   if ($Index -eq 2) {
     Write-ActionHeader 'Restore previous version'
+    $gear = if ($script:Unicode) { [string][char]0x2699 + ' ' } else { '' }
+    Out-Line ('  ' + $script:C.dim + 'Backups made by in-panel updates are restored from the panel (' + $gear + 'Settings ' + $script:G.arrow + ' Updates ' + $script:G.arrow + ' Restore previous version).' + $script:C.reset)
+    Out-Line ''
     $backupRoot = Join-Path $script:RuntimeData 'backups\installer'
     $saved = @(Get-ChildItem -LiteralPath $backupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '.pending-*' } | Sort-Object Name -Descending)
     if (-not $saved.Count) { Out-Line '  No saved installer backup exists yet. Install or repair once to create one.'; Wait-Return; return }
@@ -394,6 +424,7 @@ Initialize-SetupUi
 
 while ($true) {
   $status = Get-Status
+  if ($status.Offer) { $script:Sel = 3 } # matches the "Press Enter to install" hint
   if (-not $script:PlainMode) { Clear-Host }
   if ($script:PlainMode) {
     Show-PlainScreen $status
@@ -409,7 +440,8 @@ while ($true) {
     $answer = ([string]$answer).Trim()
     if ($answer -eq 'q' -or $answer -eq 'Q') { break }
     $n = 0
-    if (-not [int]::TryParse($answer, [ref]$n)) { continue }
+    if ($answer -eq '' -and $status.Offer) { $n = $script:Sel + 1 }
+    elseif (-not [int]::TryParse($answer, [ref]$n)) { continue }
     if ($n -lt 1 -or $n -gt $script:Items.Count) { continue }
     $choice = $n - 1
   } else {

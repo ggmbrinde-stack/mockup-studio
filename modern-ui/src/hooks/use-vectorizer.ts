@@ -367,7 +367,7 @@ export function useVectorizer() {
     const checking = st === "checking" && isFreshUpdateCheck(r, installed, checkStartedAtRef.current);
     const freshResult = check && check.statusText !== updateText("updateCheckAgain");
     const targets = freshResult && Array.isArray(r.targets) ? r.targets : [];
-    const backups = (freshResult || empty) && Array.isArray(r.backups) ? r.backups : [];
+    const backups = Array.isArray(r.backups) ? r.backups : [];
     let statusText = "";
     switch (st) {
       case "checking": statusText = updateText(checking ? "updateChecking" : "updateCheckAgain"); break;
@@ -384,10 +384,10 @@ export function useVectorizer() {
         channel: r.channel === "commits" || r.channel === "stable" ? effectiveChannel(r.channel) : effectiveChannel(u.channel),
         targets: check || empty ? targets : u.targets,
         selectedId: check || empty ? (targets.find((t: any) => t.id === r.selectedId)?.id || "") : u.selectedId,
-        backups: check || empty ? backups : u.backups,
-        selectedBackup: check || empty ? (backups.find((b: any) => b.valid)?.id || "") : u.selectedBackup,
+        backups: Array.isArray(r.backups) ? backups : u.backups,
+        selectedBackup: Array.isArray(r.backups) ? (backups.find((b: any) => b.valid && b.id === u.selectedBackup)?.id || backups.find((b: any) => b.valid)?.id || "") : u.selectedBackup,
         installedCommit: check || empty ? String(r.installed?.commit || "") : u.installedCommit,
-        hasBackups: check || empty ? backups.some((b: any) => b.valid) : u.hasBackups,
+        hasBackups: Array.isArray(r.backups) ? backups.some((b: any) => b.valid) : u.hasBackups,
         available: check ? check.available : false,
         checking: st === "checking",
         downloading: st === "downloading" || st === "installing",

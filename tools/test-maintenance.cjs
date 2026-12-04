@@ -67,15 +67,27 @@ function run(file, args, extra = {}) {
   return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
 }
 function backupNames() { return fs.existsSync(backups) ? fs.readdirSync(backups).filter(n => !n.startsWith('.')) : []; }
+// Check reads the real HKCU CEP keys; snapshot them to prove it never writes.
+const cepKeys = () => ['9','10','11','12','13','14','15','16'].map(v =>
+  cp.spawnSync('reg', ['query', 'HKCU\\Software\\Adobe\\CSXS.' + v], { encoding: 'utf8' }).stdout || '');
+const regBefore = cepKeys();
+const debugOn = regBefore.every(out => /PlayerDebugMode\s+REG_\w+\s+(0x)?1\s*$/m.test(out));
 try {
   let r = run(helper, ['-Action', 'Check']);
   assert.equal(r.code, 2); assert(r.out.includes('v' + older) && r.out.includes('v' + current));
   assert(r.out.includes('no matching validated backup'), 'older build cannot be fully compared before backup');
+  assert(r.out.includes(debugOn ? 'CEP debug mode: on for CSXS 9-16' : 'PlayerDebugMode) is off'), 'debug mode line: ' + r.out.slice(-800));
+  assert.deepEqual(cepKeys(), regBefore, 'Check never writes the registry');
+  assert(!/New-ItemProperty|Set-ItemProperty|Remove-ItemProperty|reg(\.exe)?\s+(add|delete)/i.test(fs.readFileSync(helper, 'utf8')), 'helper has no registry writes');
   r = run(helper, ['-Action', 'Backup']);
   assert.equal(r.code, 0, r.out);
   const previous = backupNames()[0]; assert(previous, 'backup created');
   assert(fs.existsSync(path.join(backups, previous, 'installer-backup.json')));
-  r = run(helper, ['-Action', 'Check']); assert(r.out.includes('Healthy:'), r.out.slice(-1000));
+  r = run(helper, ['-Action', 'Check']); assert(r.out.includes('Healthy:') || !debugOn, r.out.slice(-1000));
+  const warmInfo = path.join(work, 'agent-daemon.json');
+  fs.writeFileSync(warmInfo, JSON.stringify({ pid: process.pid, port: 1 }));
+  r = run(helper, ['-Action', 'Check']); fs.rmSync(warmInfo);
+  assert(r.out.includes('Warm Chrome: running (agent PID ' + process.pid + ')'), 'warm agent info line: ' + r.out.slice(-800));
   fs.writeFileSync(path.join(dest, 'host', 'core.jsx'), 'damaged');
   r = run(helper, ['-Action', 'Check']);
   assert(r.out.includes('PROBLEM:') || r.out.includes('Different'), 'broken install reported');
@@ -177,6 +189,24 @@ try {
   fs.rmSync(path.join(backups, previous, 'installer-backup.json'));
   r = run(helper, ['-Action', 'Restore', '-BackupId', previous]);
   assert.notEqual(r.code, 0); assert(fs.readFileSync(manifest).equals(before));
+  // Retention: the newest 5 backups stay; the one just made and the one restored from are never removed.
+  fs.rmSync(backups, { recursive: true, force: true });
+  r = run(helper, ['-Action', 'Backup']); assert.equal(r.code, 0, r.out.slice(-1200));
+  const oldest = backupNames()[0];
+  const pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+  for (let i = 1; i <= 5; i++) { pause(); fs.cpSync(path.join(backups, oldest), path.join(backups, 'copy-' + i), { recursive: true }); }
+  fs.mkdirSync(path.join(backups, 'no-metadata')); pause();
+  r = run(helper, ['-Action', 'Restore', '-BackupId', oldest]); assert.equal(r.code, 0, r.out.slice(-1200));
+  let kept = backupNames();
+  assert(kept.includes(oldest) && !kept.includes('copy-1') && kept.includes('no-metadata') && kept.length === 7,
+    'restore pruned to 5 newest plus the restored-from backup: ' + kept.join(', '));
+  const madeByRestore = kept.find(n => n !== oldest && !n.startsWith('copy-') && n !== 'no-metadata');
+  r = run(helper, ['-Action', 'Backup']); assert.equal(r.code, 0, r.out.slice(-1200));
+  kept = backupNames().filter(n => n !== 'no-metadata');
+  const newest = kept.find(n => n !== madeByRestore && !n.startsWith('copy-'));
+  assert.equal(kept.length, 5, '7 backups pruned to 5: ' + kept.join(', '));
+  assert(newest && kept.includes(madeByRestore) && ['copy-3', 'copy-4', 'copy-5'].every(n => kept.includes(n)), 'newest kept: ' + kept.join(', '));
+  assert(fs.existsSync(path.join(backups, 'no-metadata')), 'folders without metadata are not touched');
   console.log('PASS check healthy/broken, repair, backup, restore, corrupt/missing backup, locked folder, rollback. Test root: '+base);
   if (!path.resolve(base).startsWith(path.resolve(os.tmpdir()) + path.sep)) throw Error('Unsafe fixture path');
   fs.rmSync(base, { recursive: true, force: true });

@@ -12,11 +12,12 @@ const code = stripTypeScriptTypes(fs.readFileSync(file, 'utf8'))
   .replace('export function updateCheckDisplay(', 'function updateCheckDisplay(')
   .replace('export function isTargetInstalled(', 'function isTargetInstalled(')
   .replace('export function isOlderStableTarget(', 'function isOlderStableTarget(')
+  .replace('export function backupLabel(', 'function backupLabel(')
   .replace('export function updateRunStatus(', 'function updateRunStatus(')
-  + '\nmodule.exports = { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus, isOlderStableTarget };';
+  + '\nmodule.exports = { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus, isOlderStableTarget, backupLabel };';
 const sandboxModule = { exports: {} };
 vm.runInNewContext(code, { module: sandboxModule, exports: sandboxModule.exports, String, Number });
-const { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus, isOlderStableTarget } = sandboxModule.exports;
+const { isFreshUpdateCheck, updateCheckDisplay, isTargetInstalled, updateRunStatus, isOlderStableTarget, backupLabel } = sandboxModule.exports;
 const text = (key, version) => key + (version ? ':' + version : '');
 const startedAt = 1_000_000;
 assert.equal(isOlderStableTarget({ version: '3.0.0' }, 'stable', '3.0.7'), true);
@@ -24,6 +25,14 @@ assert.equal(isOlderStableTarget({ version: '3.0.10' }, 'stable', '3.0.7'), fals
 assert.equal(isOlderStableTarget({ version: '3.0.7' }, 'stable', '3.0.7'), false);
 assert.equal(isOlderStableTarget({ version: '3.0.0' }, 'commits', '3.0.7'), false);
 
+{
+  const d = new Date('2026-12-04T10:20:30Z'), p = n => String(n).padStart(2, '0');
+  const local = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  assert.equal(backupLabel({ id: '3.0.7-2026-12-04T10-20-30-123Z', version: '3.0.7' }), '3.0.7 · ' + local);
+  assert.equal(backupLabel({ id: '3.0.7-before-restore-2026-12-04T10-20-30-123Z', version: '3.0.7' }), '3.0.7 · ' + local);
+  assert.equal(backupLabel({ id: 'odd', version: '1.0.0' }), '1.0.0 · odd');
+  console.log('ok restore point label shows version and local date/time');
+}
 for (const state of ['available', 'uptodate']) {
   const stale = updateCheckDisplay({ state, current: '3.0.5', latest: '3.0.6', time: startedAt - 5, notes: 'Old news' }, '3.0.7', 0, text);
   assert.equal(stale.available, false);
@@ -145,3 +154,12 @@ assert.equal(state.update.selectedId, '');
 assert.equal(state.update.available, false);
 assert.equal(state.update.targets[0].id, 'stable:v3.0.6');
 console.log('ok actual React update hook ignores stale status and callbacks, rejects overlap, and exposes timeout');
+/* Restore points load from the first result that carries them, even a stale one. */
+const bk = [{ id: '3.0.6-2026-12-03T09-00-00-000Z', valid: true, version: '3.0.6' }];
+state.update.backups = []; state.update.selectedBackup = '';
+target.VBPanel.vectorizer.startUpdate('check', 'stable');
+tick(1000);
+callbacks.at(-1).callback(JSON.stringify({ state: 'checking', current: '3.0.7', time: 1, backups: bk }));
+assert.equal(state.update.backups.length, 1, 'stale startup result still fills restore points');
+assert.equal(state.update.selectedBackup, bk[0].id);
+console.log('ok restore points load without waiting for a fresh check');
