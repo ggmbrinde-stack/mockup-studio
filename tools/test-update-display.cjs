@@ -74,6 +74,20 @@ assert.match(panel, /updatesCurrent[\s\S]*?state\._appVersion/);
 assert.match(footer, /id="versionText"[\s\S]*?state\._appVersion[\s\S]*?<span> · .*buildLabel/);
 console.log('ok Updates and footer share manifest state; build label is separate');
 
+/* Owner-only commits channel: off unless localStorage says so, and then every request is coerced to stable. */
+const chSrc = stripTypeScriptTypes(fs.readFileSync(path.join(root, "modern-ui/src/lib/update-channel.ts"), "utf8")).replace(/export function/g, "function");
+const store = {};
+const ch = { exports: {} };
+vm.runInNewContext(chSrc + "\nmodule.exports = { effectiveChannel, setCommitsChannelEnabled };", { module: ch, localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; }, removeItem: k => { delete store[k]; } } });
+assert.equal(ch.exports.effectiveChannel("commits"), "stable", "colleagues never get the commits channel");
+ch.exports.setCommitsChannelEnabled(true);
+assert.equal(ch.exports.effectiveChannel("commits"), "commits");
+assert.equal(ch.exports.effectiveChannel("bogus"), "stable");
+ch.exports.setCommitsChannelEnabled(false);
+assert.equal(ch.exports.effectiveChannel("commits"), "stable");
+console.log("ok commits channel is opt-in per PC and coerced to stable otherwise");
+ch.exports.setCommitsChannelEnabled(true);
+
 const hookFile = path.join(root, 'modern-ui/src/hooks/use-vectorizer.ts');
 const hookSource = stripTypeScriptTypes(fs.readFileSync(hookFile, 'utf8'))
   .replace(/^import .*;\s*$/gm, '').replace('export function useVectorizer', 'function useVectorizer');
@@ -89,7 +103,7 @@ vm.runInNewContext(hookSource + '\nuseVectorizer();', {
     evalJsx: (script, callback) => callbacks.push({ script, callback }),
     parseResult: txt => txt ? JSON.parse(txt) : {},
   }),
-  isFreshUpdateCheck, updateCheckDisplay, updateRunStatus,
+  isFreshUpdateCheck, updateCheckDisplay, updateRunStatus, effectiveChannel: ch.exports.effectiveChannel,
   setTimeout: (callback, delay) => { jobs.set(++timer, { callback, delay }); return timer; },
   clearTimeout: id => jobs.delete(id),
 });

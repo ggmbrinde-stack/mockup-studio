@@ -5,6 +5,11 @@ const os = require('os');
 const cp = require('child_process');
 const assert = require('assert');
 const root = path.resolve(__dirname, '..');
+// Versions derive from the manifest, so a release bump does not break this test.
+const [current, older, newer] = (() => {
+  const [M, m, p] = /ExtensionBundleVersion="(\d+)\.(\d+)\.(\d+)"/.exec(fs.readFileSync(path.join(root, 'CSXS', 'manifest.xml'), 'utf8')).slice(1).map(Number);
+  return [`${M}.${m}.${p}`, p > 0 ? `${M}.${m}.${p - 1}` : m > 0 ? `${M}.${m - 1}.99` : `${M - 1}.99.99`, `${M}.${m}.${p + 1}`];
+})();
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ms-menu-'));
 const app = path.join(base, 'App Data');
 const home = path.join(base, 'User Profile');
@@ -38,17 +43,17 @@ try {
   const originalManifest = fs.readFileSync(manifest,'utf8');
   let r = run('1\n\n7\n');
   assert.equal(r.status, 0, r.out.slice(-1000));
-  assert(r.out.includes('Installed: v3.0.7, build') && r.out.includes('Bundled:   v3.0.7, build'));
+  assert(r.out.includes('Installed: v' + current + ', build') && r.out.includes('Bundled:   v' + current + ', build'));
   assert(fs.readFileSync(path.join(dest, 'host','core.jsx')).equals(original), 'check is read only');
   assert(!fs.existsSync(path.join(work,'installer-log.txt')),'read-only check did not create a log');
   r = run('invalid\n0\n9\n4\nn\n7\n');
   assert.equal(r.status,0); assert(fs.readFileSync(manifest,'utf8') === originalManifest, 'invalid input/cancel left install alone');
-  fs.writeFileSync(manifest, originalManifest.replace(/3\.0\.7/g,'3.0.6'));
-  r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Installed: v3.0.6') && r.out.includes('Bundled:   v3.0.7'));
-  fs.writeFileSync(manifest, originalManifest.replace(/3\.0\.7/g,'3.0.8'));
+  fs.writeFileSync(manifest, originalManifest.split(current).join(older));
+  r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('Installed: v' + older) && r.out.includes('Bundled:   v' + current));
+  fs.writeFileSync(manifest, originalManifest.split(current).join(newer));
   r = run('4\n\n7\n');
   assert.equal(r.status,1); assert(r.out.includes('newer than bundled'),r.out.slice(-1200));
-  assert(fs.readFileSync(manifest,'utf8').includes('3.0.8'), 'newer install preserved');
+  assert(fs.readFileSync(manifest,'utf8').includes(newer), 'newer install preserved');
   fs.writeFileSync(manifest, originalManifest);
   const lockDir=path.join(local,'MockupStudio'); fs.mkdirSync(lockDir,{recursive:true});
   const lock=path.join(lockDir,'installer.lock'), ready=path.join(base,'lock-ready');
@@ -87,7 +92,7 @@ try {
   assert(r.out.includes('Restore complete'));
   assert(fs.readFileSync(path.join(dest,'host','core.jsx')).equals(original));
   assert.equal(fs.readFileSync(path.join(work,'keep.txt'),'utf8'),'user files');
-  assert(fs.readFileSync(path.join(work,'installer-log.txt'),'utf8').includes('Restored: v3.0.7'),'persistent installer log captures the action');
+  assert(fs.readFileSync(path.join(work,'installer-log.txt'),'utf8').includes('Restored: v' + current),'persistent installer log captures the action');
   fs.rmSync(manifest);
   r = run('1\n\n7\n'); assert.equal(r.status,2); assert(r.out.includes('PROBLEM: Missing: CSXS\\manifest.xml'));
   const owned=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});

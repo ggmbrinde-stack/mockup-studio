@@ -1,18 +1,24 @@
 # Changelog — Mockup Studio
 
-## Installer maintenance (unreleased, 2026-11-28)
+## 3.0.8 — 2026-12-04
 
-- Added read-only installation and bundled-build checks, repair, and selection of validated installer backups by version/build.
-- Backup integrity covers all saved files, including agent dependencies. Restore stages and verifies before replacing files, and rolls back on failure.
-- Wait for recorded background agent processes to exit before swapping the extension folder; never terminate unrelated Node or Chrome processes.
+### Fixed
+- **PNGs are exported at the requested size.** Illustrator ignores the PNG24 resolution option, so every export came out at 1 px per point. `VB.exportPng` now sets a percentage scale (capped at about 2 MP; Magnific up to 6 MP), makes the temporary document active right before export, retries once when no file appears, and reports the real size after the 28 MB guard. Batch preparation keeps `duplicateFailed` and `artboardFailed` as their own error codes.
+- **Warm Chrome restarts itself when its code changes** (fingerprint, stale flag and restart lock), and SVG downloads are captured on any vectorizer.ai subdomain.
+- **Sign-in is checked before a run** against the vectorizer.ai account page, including its Portuguese labels.
+- **One agent launch can no longer block another**: each launch logs to its own file instead of a shared log.
 
-## Installer repair (unreleased, 2026-11-27)
+### Changed
+- **Updates are safe while you work.** The updater refuses to install while a vectorization is running or when the target is older than the installed version, and writes its status as soon as it holds the update lock. The panel disables Update during a batch and pauses Vectorize while an update installs (EN + PT).
+- **Updater:** choose a version from the list, matching agent dependencies are checked, only one update request runs at a time, and the file swap runs in a separate applier script.
+- **Installer maintenance menu:** read-only checks of the installation and the bundled build, Repair, and Restore from a validated backup by version and build. Backups cover every saved file, including agent dependencies; restore stages and verifies first and rolls back on failure. It waits for recorded agent processes to exit before swapping the extension folder and never stops unrelated Node or Chrome processes.
+- **Installer repair:** panel files and loadable agent dependencies are staged and verified before an installation is replaced (a clean install keeps the previous panel if dependencies fail); Node/npm execution and the minimum Node version are validated, with checksum verification for official Node LTS downloads kept; setup fails clearly if every Adobe CEP registry write is denied; deep `node_modules` paths are removed safely and the CMD uses unique extraction paths.
+- **Release ZIP includes the React `dist/` build** and its referenced assets; the disabled Google Flow Chrome bridge is no longer bundled in the CMD.
+- **The agent launches without a console window** through `agent/hidden-launcher.exe`, which every update package now requires.
 
-- Stage and verify panel files and loadable agent dependencies before replacing an installation. Clean install keeps the previous panel if dependencies fail.
-- Propagate menu child failures, remove deep `node_modules` paths safely, and use unique CMD extraction paths.
-- Validate Node/npm execution and the minimum Node version; retain checksum verification for official Node LTS downloads.
-- Fail clearly if every Adobe CEP registry write is denied, instead of reporting a working panel.
-- Include the React `dist/` build and referenced assets in the release ZIP; omit the disabled Google Flow Chrome bridge from the CMD.
+### Added
+- **Magnific image tools (in development):** Creative 2x/4x upscale and Precision restoration of a selected image or artwork, with a free offline test. A real run needs an API key and an explicit paid-run confirmation.
+- **Bug reports:** a small redacted report is saved locally after vectorization or Warm Chrome failures and cancellations, and you can view and delete it in the panel. Nothing is sent anywhere.
 
 ## 3.0.7 — 2026-11-27
 

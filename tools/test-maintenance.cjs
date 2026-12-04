@@ -7,6 +7,11 @@ const os = require('os');
 const cp = require('child_process');
 const assert = require('assert');
 const root = path.resolve(__dirname, '..');
+// Versions derive from the manifest, so a release bump does not break this test.
+const [current, older, newer] = (() => {
+  const [M, m, p] = /ExtensionBundleVersion="(\d+)\.(\d+)\.(\d+)"/.exec(fs.readFileSync(path.join(root, 'CSXS', 'manifest.xml'), 'utf8')).slice(1).map(Number);
+  return [`${M}.${m}.${p}`, p > 0 ? `${M}.${m}.${p - 1}` : m > 0 ? `${M}.${m - 1}.99` : `${M - 1}.99.99`, `${M}.${m}.${p + 1}`];
+})();
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ms-maint-'));
 const app = path.join(base, 'App Data');
 const local = path.join(base, 'Local Data');
@@ -54,7 +59,7 @@ install = install.replace(registry, '$csxsVersions = @() # isolated test: regist
 fs.writeFileSync(path.join(src, 'install.ps1'), install);
 fs.writeFileSync(path.join(work, 'keep.txt'), 'artwork and profile sentinel');
 const manifest = path.join(dest, 'CSXS', 'manifest.xml');
-fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/3\.0\.7/g, '3.0.6'));
+fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').split(current).join(older));
 function run(file, args, extra = {}) {
   const r = cp.spawnSync(ps, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file, ...args],
     { env: { ...env, ...extra }, encoding: 'utf8', timeout: 90000, maxBuffer: 4 * 1024 * 1024 });
@@ -64,7 +69,7 @@ function run(file, args, extra = {}) {
 function backupNames() { return fs.existsSync(backups) ? fs.readdirSync(backups).filter(n => !n.startsWith('.')) : []; }
 try {
   let r = run(helper, ['-Action', 'Check']);
-  assert.equal(r.code, 2); assert(r.out.includes('v3.0.6') && r.out.includes('v3.0.7'));
+  assert.equal(r.code, 2); assert(r.out.includes('v' + older) && r.out.includes('v' + current));
   assert(r.out.includes('no matching validated backup'), 'older build cannot be fully compared before backup');
   r = run(helper, ['-Action', 'Backup']);
   assert.equal(r.code, 0, r.out);
@@ -76,7 +81,7 @@ try {
   assert(r.out.includes('PROBLEM:') || r.out.includes('Different'), 'broken install reported');
   r = run(path.join(src, 'install.ps1'), ['-Clean']);
   assert.equal(r.code, 0, r.out.slice(-2000));
-  assert(fs.readFileSync(manifest, 'utf8').includes('3.0.7'), 'repaired with bundled build');
+  assert(fs.readFileSync(manifest, 'utf8').includes(current), 'repaired with bundled build');
   assert.equal(backupNames().length, 1, 'damaged installation not saved as validated backup');
   const batchFile = path.join(dest, 'host', 'batch.jsx');
   const batchOriginal = fs.readFileSync(batchFile);
@@ -88,7 +93,7 @@ try {
   fs.writeFileSync(batchFile, batchOriginal);
   r = run(helper, ['-Action', 'Restore', '-BackupId', previous]);
   assert.equal(r.code, 0, r.out);
-  assert(fs.readFileSync(manifest, 'utf8').includes('3.0.6'), 'previous version restored');
+  assert(fs.readFileSync(manifest, 'utf8').includes(older), 'previous version restored');
   assert.equal(fs.readFileSync(path.join(work, 'keep.txt'), 'utf8'), 'artwork and profile sentinel');
   const interrupted = path.join(app,'Adobe','CEP','extensions','.mockup-restore-old-test');
   fs.renameSync(dest,interrupted);

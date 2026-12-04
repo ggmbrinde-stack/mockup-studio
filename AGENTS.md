@@ -20,7 +20,7 @@ Node/Puppeteer agent, and places editable SVGs on the `Vectorizer` layer fitted 
 Also: SVG history/re-place, optional Warm Chrome daemon, a user-triggered updater, Magnific image tools
 (in development), local bug reports, and a vectorize shortcut (default `Ctrl+Shift+Ç`, panel focus only).
 
-Current release: **3.0.7**. `CSXS/manifest.xml` (bundle and both extensions), `modern-ui/package.json`,
+Current release: **3.0.8**. `CSXS/manifest.xml` (bundle and both extensions), `modern-ui/package.json`,
 `CHANGELOG.md`, `README.md` and `ARCHITECTURE.md` carry the version; keep them in agreement on release.
 
 ## Paths

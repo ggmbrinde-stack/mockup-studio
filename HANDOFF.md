@@ -3,6 +3,17 @@
 Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are preserved verbatim in
 `docs/archive/HANDOFF_2026-12-02.md`; they are history, not tasks. Codex sessions are not continued.
 
+## Update 2026-12-04
+
+- Committed `e37aec3` on `experimental` (Warm Chrome fingerprint restart, sign-in check, per-launch logs,
+  update refusals while vectorizing/for older versions, early updater status, Vectorize paused during an
+  update). Reviewer approved; user tested item 6 (panel refuses Update during a batch). Not pushed.
+- CMD `C087127B…7ECA1` (63 files) synced to the installed copy and, at the user's request, copied to the
+  colleague-facing `C:\Users\User\Drime\Drime\Instaladores` (exception to stable-only; LEIA-ME.txt
+  updated; old CMD 368B9F93… backed up in the session scratchpad). It still reports 3.0.7: release 3.0.8
+  from `main` next so the stable updater can deliver it.
+- Later: gate the Warm Chrome toggle and sign-in check during an update (Reviewer nit).
+
 ## Current state (checked 2026-12-03)
 
 - **Checkout:** `C:\Users\User\Videos\GGM\repos\mockup-studio`, branch `experimental` (renamed from

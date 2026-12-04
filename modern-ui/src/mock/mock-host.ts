@@ -223,6 +223,7 @@ const PRESETS: Preset[] = [
   { id: "error", label: "Vectorize error", group: "Errors" },
   { id: "hostError", label: "Host scripts missing", group: "Errors" },
   { id: "updateAvailable", label: "Update available", group: "Updates" },
+  { id: "updateCommits", label: "Update available (owner: commits channel on)", group: "Updates" },
   { id: "setupWizard", label: "Setup wizard", group: "Overlays" },
 ];
 
@@ -403,6 +404,7 @@ function presetPatch(id: string, core: Core): any {
         _logLines: logs(["[error] " + statusOf(t, "errorHost")]),
       };
     case "updateAvailable":
+    case "updateCommits":
       return {
         ...quiet,
         _statusKey: "statusReady",
@@ -623,6 +625,11 @@ export function installMockHost(): boolean {
   if (g.__adobe_cep__ && typeof g.__adobe_cep__.evalScript === "function") return false;
   try {
     if (new URLSearchParams(location.search).get("mock") === "0") return false;
+    /* The owner-only commits channel is a per-PC localStorage opt-in: mirror it from the preset before the panel mounts. */
+    try {
+      if (new URLSearchParams(location.search).get("state") === "updateCommits") localStorage.setItem("vb_commits_channel", "1");
+      else localStorage.removeItem("vb_commits_channel");
+    } catch { }
   } catch { }
 
   g.SystemPath = { EXTENSION: "extension", USER_DATA: "userData", MY_DOCUMENTS: "myDocuments" };

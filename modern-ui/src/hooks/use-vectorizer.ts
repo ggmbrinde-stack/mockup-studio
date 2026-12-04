@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useCallback } from "react";
 import { useCore } from "../context/core-context";
 import { hostBridge, setHostOk, getCS, useHost } from "../hooks/use-host";
+import { effectiveChannel } from "../lib/update-channel";
 import { isFreshUpdateCheck, updateCheckDisplay, updateRunStatus } from "../lib/update-check-display";
 import { recordBugReport } from "../lib/bug-report";
 import { startSignIn, checkSignIn } from "../lib/sign-in-handover";
@@ -380,7 +381,7 @@ export function useVectorizer() {
       updateArmed: st === "available" && check?.available ? u && live.current.updateArmed : false,
       update: {
         ...u,
-        channel: r.channel === "commits" || r.channel === "stable" ? r.channel : u.channel,
+        channel: r.channel === "commits" || r.channel === "stable" ? effectiveChannel(r.channel) : effectiveChannel(u.channel),
         targets: check || empty ? targets : u.targets,
         selectedId: check || empty ? (targets.find((t: any) => t.id === r.selectedId)?.id || "") : u.selectedId,
         backups: check || empty ? backups : u.backups,
@@ -426,7 +427,8 @@ export function useVectorizer() {
     }, 1000);
   }, [evalJsx, parseResult, renderUpdate, finishUpdate]);
 
-  const startUpdate = useCallback((action: string, channel = "stable", targetId = "") => {
+  const startUpdate = useCallback((action: string, requested = "stable", targetId = "") => {
+    const channel = effectiveChannel(requested);
     if (!hostBridge.hostOk) { actions.showError(actions.t("errorHost")); return; }
     if (updateRequestRef.current || live.current.update.needsRestart) return;
     const cur = live.current;

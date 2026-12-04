@@ -1,9 +1,23 @@
 import { useCore } from "../context/core-context";
+import { useState } from "react";
+import { commitsChannelEnabled, setCommitsChannelEnabled } from "../lib/update-channel";
 import { isOlderStableTarget, isTargetInstalled } from "../lib/update-check-display";
 
 export function UpdatesPanel() {
   const { state, actions } = useCore();
   const u = state.update;
+  const [commitsOn, setCommitsOn] = useState(commitsChannelEnabled);
+  const toggleCommits = (e: React.MouseEvent) => {
+    if (!e.altKey) return;
+    e.preventDefault();
+    const on = !commitsOn;
+    setCommitsChannelEnabled(on);
+    setCommitsOn(on);
+    if (!on && u.channel !== "stable") {
+      actions.setState({ updateArmed: false, update: { ...u, channel: "stable", targets: [], selectedId: "", available: false, notes: "", statusText: "" } });
+      v()?.startUpdate?.("check", "stable");
+    }
+  };
   const controlsDisabled = u.checking || u.downloading || u.needsRestart;
   const batchLive = !!(state.busy || state.waiting || state.batch);
   const applyDisabled = controlsDisabled || batchLive;
@@ -22,12 +36,12 @@ export function UpdatesPanel() {
   };
   return (
     <details className="panel" id="updatesBox" open>
-      <summary className="panelTitle">{actions.t("updatesTitle")}</summary>
+      <summary className="panelTitle" onClick={toggleCommits}>{actions.t("updatesTitle")}</summary>
       <div className="hint" id="updateVersionText">
         {state._appVersion ? actions.t("updatesCurrent").replace("{version}", state._appVersion) : ""}
         {" · " + actions.t("updatesInstalledCommit").replace("{commit}", u.installedCommit ? u.installedCommit.slice(0, 10) : actions.t("updatesUnknownCommit"))}
       </div>
-      <div className="field">
+      {commitsOn && <div className="field">
         <label htmlFor="updateChannel">{actions.t("updatesChannel")}</label>
         <select id="updateChannel" value={u.channel} disabled={controlsDisabled} onChange={e => {
           const channel = e.target.value === "commits" ? "commits" : "stable";
@@ -37,13 +51,13 @@ export function UpdatesPanel() {
           <option value="stable">{actions.t("updatesStable")}</option>
           <option value="commits">{actions.t("updatesCommits")}</option>
         </select>
-      </div>
+      </div>}
       {u.targets.length > 0 && <div className="field">
         <label htmlFor="updateTarget">{actions.t("updatesSelectTarget")}</label>
         <select id="updateTarget" value={u.selectedId} disabled={controlsDisabled} onChange={e => actions.setState({ updateArmed: false, update: { ...u, selectedId: e.target.value, available: false } })}>
           <option value="" disabled>{actions.t("updatesChooseTarget")}</option>
           {u.targets.map(target => <option key={target.id} value={target.id} disabled={isOlderStableTarget(target, u.channel, state._appVersion)}>
-            {target.version +(target.commit ? " · " + target.commit.slice(0, 10) + " · " + target.date : "")}
+            {target.version + (target.commit ? " · " + target.commit.slice(0, 10) + " · " + target.date : "")}
           </option>)}
         </select>
         {selected && <div className="hint" id="updateSelectedText">{actions.t("updatesSelected")}: {selected.version}{selected.commit ? " · " + selected.commit.slice(0, 10) + " · " + selected.date : ""}</div>}
