@@ -216,6 +216,42 @@ async function main() {
   assert(data['/fixture/agent-daemon.json'], 'host leaves daemon record for controller');
   console.log('ok host cancellation hands intact daemon record to stop controller without taskkill');
 
+  {
+    // R4a: one Stop with several active Warm Chrome items launches daemon-stop once and still
+    // marks every active item cancelled; a finished item is left alone.
+    const stopAll = hostSource.slice(hostSource.indexOf('VB._agentStopPath = function'), hostSource.indexOf('/* --- Safe updater bridge'));
+    const files = {
+      '/fixture/agent-status-9-0.json': JSON.stringify({ state:'vectorizing', time:Date.now(), pid:4321, viaDaemon:true }),
+      '/fixture/agent-status-9-1.json': JSON.stringify({ state:'loading', time:Date.now(), pid:4321, viaDaemon:true }),
+      '/fixture/agent-status-9-2.json': JSON.stringify({ state:'launching', time:Date.now(), pid:4321, viaDaemon:true }),
+      '/fixture/agent-status-9-3.json': JSON.stringify({ state:'done', time:Date.now(), pid:4321, viaDaemon:true, svgPath:'x.svg' }),
+      '/fixture/agent-daemon.json': JSON.stringify({ time:Date.now(), pid:4321, port:12345, token:'fixture' }),
+    };
+    const stops = [];
+    const VB2 = {
+      agentPaths: () => ({ work:'/fixture', profile:'/fixture/profile', status:'/fixture/agent-status.json' }),
+      _isSafeStatusPath: () => true, readTextFile: p => files[p] || '',
+      fromJSON: JSON.parse, log() {}, _statusKey: () => 'fixture',
+      agentStart: mode => { stops.push(mode); return 'started'; },
+      _psLaunch: () => { throw Error('must not kill daemon PID'); },
+    };
+    class File2 { constructor(p) { this.path = p; } open() { return true; } write(s) { files[this.path] = s; } close() { } }
+    class Folder2 {
+      constructor(p) { this.path = p; this.exists = true; }
+      getFiles(filter) { return Object.keys(files).map(p => ({ name: p.split('/').pop(), fsName: p })).filter(filter); }
+    }
+    vm.runInNewContext(stopAll, { VB: VB2, File: File2, Folder: Folder2, Date, Number, parseInt, String });
+    assert.equal(VB2.agentStopAll(), 'ok');
+    assert.deepEqual(stops, ['daemon-stop'], 'one daemon-stop per Stop: ' + stops.join(','));
+    for (const i of [0, 1, 2]) assert.equal(JSON.parse(files['/fixture/agent-status-9-' + i + '.json']).state, 'cancelled', 'item ' + i);
+    assert.equal(JSON.parse(files['/fixture/agent-status-9-3.json']).state, 'done', 'a finished item is untouched');
+    // A single-item stop (no shared marker) still launches its own daemon-stop.
+    files['/fixture/agent-status-9-0.json'] = JSON.stringify({ state:'vectorizing', time:Date.now(), pid:4321, viaDaemon:true });
+    assert.equal(VB2.agentStop('/fixture/agent-status-9-0.json'), 'ok');
+    assert.deepEqual(stops, ['daemon-stop', 'daemon-stop']);
+    console.log('ok R4a: one Stop launches daemon-stop once and cancels every active item');
+  }
+
   const daemon = cp.spawn(process.execPath, [childSource, record, profile], { stdio: 'ignore' });
   try {
     await until(() => read()?.port);

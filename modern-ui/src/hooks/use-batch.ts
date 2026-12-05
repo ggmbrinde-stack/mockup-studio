@@ -3,6 +3,42 @@ import { useCore } from "../context/core-context";
 import { useHost } from "../hooks/use-host";
 import { recordBugReport } from "../lib/bug-report";
 
+const JOB_TIMEOUT_MS = 300000; // the agent's own run timeout (daemon /run and host --timeout)
+// A status file that has not changed for a whole job timeout means a lost or frozen run.
+const STALL_MS = JOB_TIMEOUT_MS + 30000;
+// Backstop once the run is past starting/launching, even if the status keeps changing.
+const ITEM_WATCHDOG_MS = 360000;
+// run.js may sit in 'launching' (rewritten every 900 ms) for a slot or a stale-daemon restart:
+// up to ~330 s drain + 60 s start + 120 s slot wait. Its s.time age check never fires then.
+const LAUNCH_LIMIT_MS = 600000;
+
+/* A worker slot is freed once per item: when its agent run is done (S4), or when it fails or is skipped. */
+function freeSlot(b: any, j: any) {
+  if (j.slotFreed) return;
+  j.slotFreed = true;
+  b.active = Math.max(0, (b.active || 0) - 1);
+}
+
+const AGENT_STAGES: [string, string][] = [
+  ["launchMs", "launch"], ["loadMs", "load"], ["uploadMs", "upload"], ["dialogMs", "size check"],
+  ["vectorizeMs", "vectorize"], ["resultMs", "result"], ["downloadPageMs", "download page"],
+  ["exportOptionsMs", "export options"], ["downloadMs", "download"],
+];
+
+/* One log line per placed item: the agent's own stages (optional, older agents send none),
+   the panel-side wait before the agent ran, and the placement. */
+function timingLine(j: any, placeMs: number): string {
+  const s = j.agentStatus || {};
+  const t = s.timings && typeof s.timings === "object" ? s.timings : null;
+  const parts: string[] = [];
+  const agentMs = Number(s.elapsedMs) || 0;
+  if (j.doneAt && j.startedAt && agentMs) parts.push("wait/slot " + Math.max(0, j.doneAt - j.startedAt - agentMs) + " ms");
+  if (t) for (const [key, label] of AGENT_STAGES) if (typeof t[key] === "number") parts.push(label + " " + t[key] + " ms");
+  if (agentMs) parts.push("agent total " + agentMs + " ms");
+  parts.push("place " + placeMs + " ms");
+  return "Item " + (j.index + 1) + " timings: " + parts.join(", ") + (s.warm ? " (warm)" : "") + (s.resultGoto ? " | result page " + s.resultGoto : "");
+}
+
 export function useBatch() {
   const { actions } = useCore();
   const { hostOk, evalJsx, parseResult, friendlyError } = useHost(actions.t);
@@ -11,6 +47,10 @@ export function useBatch() {
   const live = useMemo(() => ({ get current() { return actions.live; } }), [actions]);
   const launchQueueRef = useRef<Array<Function>>([]);
   const launchingRef = useRef(false);
+  // S4 frees a slot before placement, so placements queue here: one placeSVG in flight, in order.
+  const placeQueueRef = useRef<Array<Function>>([]);
+  const placingRef = useRef(false);
+  const placeGenRef = useRef(0);
   const daemonTriesRef = useRef<Record<number, number>>({});
   const restartingRef = useRef(false); // a stale Warm Chrome is being restarted
   const staleFailedRef = useRef(false); // that restart timed out in this batch: fail, don't re-arm
@@ -118,7 +158,7 @@ export function useBatch() {
     if (!b || !j || j.done) return;
     b.reportStage = j.phase === "place" ? "placement" : j.phase === "pending" ? "export" : "agent";
     b.reportCode = reason === "no status" ? "no_status" : reason === "no SVG" ? "no_svg" : reason === "login required" ? "login_required" : /^stuck:/.test(reason) ? "timeout" : "failed";
-    j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
+    j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; freeSlot(b, j);
     actions.addHistory("batchFailed", "#" + (j.index + 1), false, reason || "error");
     actions.log("Batch item " + (j.index + 1) + " failed: " + (reason || ""));
     if (!b.cancelled) { updateBatchStatus(); scheduleBatch(token); batchMaybeFinish(); }
@@ -129,7 +169,7 @@ export function useBatch() {
     const b = live.current.batch;
     if (!b || !j || j.done) return;
     b.reportStage = "bounds"; b.reportCode = reason === "emptyBounds" ? "empty_bounds" : "skipped";
-    j.done = true; j.phase = "skipped"; b.skipped++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
+    j.done = true; j.phase = "skipped"; b.skipped++; b.doneCount++; freeSlot(b, j);
     actions.addHistory("batchSkipped", "#" + (j.index + 1), false, reason || "");
     if (!b.cancelled) { updateBatchStatus(); scheduleBatch(token); batchMaybeFinish(); }
     else batchMaybeFinish();
@@ -254,7 +294,7 @@ export function useBatch() {
     try {
       xhr.send(JSON.stringify({
         png: j.pngPath, out: paths.out, profile: paths.profile, debug: paths.debug,
-        work: paths.work, status: j.statusPath, timeout: 300000,
+        work: paths.work, status: j.statusPath, timeout: JOB_TIMEOUT_MS,
       }));
       daemonTriesRef.current[j.index] = tries + 1;
       j.phase = "agent";
@@ -268,6 +308,7 @@ export function useBatch() {
   const launchBatchAgent = useCallback((j: any, token: number) => {
     const b = live.current.batch;
     if (!b || b.cancelled || token !== live.current.runToken || j.done) return;
+    j.pollSince = 0; // the time limits count from the next accepted launch, not from queueing
     if (tryDaemonSubmit(j, token)) return;
     launchAgentProcess(j, token);
   }, [live.current.batch, live.current.runToken, tryDaemonSubmit, launchAgentProcess]);
@@ -309,6 +350,20 @@ export function useBatch() {
       if (token !== live.current.runToken || !live.current.batch || live.current.batch.cancelled || j.done) return;
       let s: any = {};
       try { s = JSON.parse(String(text || "{}")); } catch { s = {}; }
+      const now = Date.now();
+      const launchPhase = !!s && (s.state === "starting" || s.state === "launching");
+      if (!j.pollSince) { j.lastChangeAt = now; j.lastStatusText = ""; j.launchSince = 0; }
+      // The watchdog waits while the run is still starting/launching; LAUNCH_LIMIT_MS bounds that phase.
+      if (!j.pollSince || launchPhase) j.pollSince = now;
+      if (!launchPhase) j.launchSince = 0; else if (!j.launchSince) j.launchSince = now;
+      if (String(text || "") !== j.lastStatusText) { j.lastStatusText = String(text || ""); j.lastChangeAt = now; }
+      const terminal = s && (s.state === "done" || s.state === "error" || s.state === "loginRequired");
+      if (!terminal) {
+        const shown = (s && s.state) || "no status";
+        if (now - j.lastChangeAt > STALL_MS) return batchFailJob(j, "stuck: " + shown, token);
+        if (j.launchSince && now - j.launchSince > LAUNCH_LIMIT_MS) return batchFailJob(j, "stuck: " + shown + " (time limit)", token);
+        if (now - j.pollSince > ITEM_WATCHDOG_MS) return batchFailJob(j, "stuck: " + shown + " (time limit)", token);
+      }
       if (!s || !s.state) {
         const age0 = Date.now() - (j.agentStartedAt || Date.now());
         if (age0 > 60000 && !j.lastStatusAt) return batchFailJob(j, "no status", token);
@@ -332,8 +387,13 @@ export function useBatch() {
       if (s.state === "loginRequired") return batchFailJob(j, "login required", token);
       if (s.state === "error") return batchFailJob(j, s.message || "agent error", token);
       if (s.state === "done") {
-        if (s.svgPath) return placeBatchJob(j, s.svgPath, s, token);
-        return batchFailJob(j, "no SVG", token);
+        if (!s.svgPath) return batchFailJob(j, "no SVG", token);
+        // S4: a Warm Chrome run is finished, so its slot goes to the next item while this one is
+        // placed. Not a one-shot run: it writes 'done' before closing its Chrome, which still holds
+        // the profile, so that slot frees in the place callback as before.
+        j.doneAt = Date.now(); j.agentStatus = s;
+        if (s.viaDaemon || s.warm) { freeSlot(b, j); scheduleBatch(token); }
+        return placeBatchJob(j, s.svgPath, s, token);
       }
       setTimeout(() => pollBatchJob(j, token), 350);
     });
@@ -343,32 +403,59 @@ export function useBatch() {
     const b = live.current.batch;
     if (!b || b.cancelled || token !== live.current.runToken || j.done) return;
     j.phase = "place"; j.stageLabel = actions.t("statusPlacing"); updateBatchStatus();
-    const placeT0 = Date.now();
-    const payload = {
-      svgPath: svgPath,
-      union: j.union,
-      layerName: "Vectorizer",
-      hideOriginal: !!live.current.settings.hideOriginal,
-      docFullName: j.docFullName || b.docFullName,
-      docName: j.docName || b.docName,
-      batchIndex: j.index,
-      batchJobId: j.jobId || b.jobId || "",
-    };
-    const encoded = encodeURIComponent(JSON.stringify(payload));
-    evalJsx(`VB.placeSVG(${JSON.stringify(encoded)})`, (result: string) => {
-      if (token !== live.current.runToken || !live.current.batch || j.done) return;
-      const r = parseResult(result);
-      const totalMs = Date.now() - (j.startedAt || placeT0);
-      if (r.ok) {
-        j.done = true; j.phase = "done"; b.ok++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
-        actions.addHistory("batchPlaced", "#" + (j.index + 1), true, (r.embedded ? "" : "(linked) ") + actions.fmtElapsed(totalMs));
-      } else {
-        b.reportStage = "placement"; b.reportCode = r.error === "docChanged" ? "doc_changed" : "failed";
-        j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; b.active = Math.max(0, (b.active || 0) - 1);
-        actions.addHistory("batchFailed", "#" + (j.index + 1), false, (r.error || "place failed") + " · " + actions.fmtElapsed(totalMs));
+    placeQueueRef.current.push((release: () => void) => {
+      if (token !== live.current.runToken || !live.current.batch || live.current.batch.cancelled || j.done) return release();
+      const placeT0 = Date.now();
+      const payload = {
+        svgPath: svgPath,
+        union: j.union,
+        layerName: "Vectorizer",
+        hideOriginal: !!live.current.settings.hideOriginal,
+        docFullName: j.docFullName || b.docFullName,
+        docName: j.docName || b.docName,
+        batchIndex: j.index,
+        batchJobId: j.jobId || b.jobId || "",
+      };
+      const encoded = encodeURIComponent(JSON.stringify(payload));
+      try { evalJsx(`VB.placeSVG(${JSON.stringify(encoded)})`, (result: string) => {
+        release();
+        if (token !== live.current.runToken || !live.current.batch || j.done) return;
+        const r = parseResult(result);
+        const totalMs = Date.now() - (j.startedAt || placeT0);
+        actions.log(timingLine(j, Date.now() - placeT0));
+        if (r.ok) {
+          j.done = true; j.phase = "done"; b.ok++; b.doneCount++; freeSlot(b, j);
+          actions.addHistory("batchPlaced", "#" + (j.index + 1), true, (r.embedded ? "" : "(linked) ") + actions.fmtElapsed(totalMs));
+        } else {
+          b.reportStage = "placement"; b.reportCode = r.error === "docChanged" ? "doc_changed" : "failed";
+          j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; freeSlot(b, j);
+          actions.addHistory("batchFailed", "#" + (j.index + 1), false, (r.error || "place failed") + " · " + actions.fmtElapsed(totalMs));
+        }
+        // The slot is already free (S4); the batch is busy until every item is placed.
+        const busy = b.doneCount < b.total;
+        if (!b.cancelled) { actions.setState({ busy, waiting: busy }); actions.updateButtons(); updateBatchStatus(); scheduleBatch(token); batchMaybeFinish(); }
+        else batchMaybeFinish();
+      }); } catch (e) {
+        release();
+        batchFailJob(j, String(e || "place failed"), token);
       }
-      if (!b.cancelled) { actions.setState({ busy: (b.active > 0), waiting: (b.active > 0) }); actions.updateButtons(); updateBatchStatus(); scheduleBatch(token); batchMaybeFinish(); }
-      else batchMaybeFinish();
+    });
+    runPlaceQueue();
+  }
+
+  function runPlaceQueue() {
+    if (placingRef.current) return;
+    const task = placeQueueRef.current.shift();
+    if (!task) return;
+    placingRef.current = true;
+    let released = false;
+    const gen = placeGenRef.current;
+    task(() => {
+      // A late callback from before a reset must not unlock the new batch's queue.
+      if (released || gen !== placeGenRef.current) return;
+      released = true;
+      placingRef.current = false;
+      setTimeout(runPlaceQueue, 0);
     });
   }
 
@@ -416,6 +503,8 @@ export function useBatch() {
     /* A new attempt hides the previous failure instead of leaving it on screen. */
     actions.setState({ _errorText: "" });
     lastBatchStatusRef.current = "";
+    // A placeSVG callback lost in an earlier batch must not block this one.
+    placeGenRef.current++; placeQueueRef.current = []; placingRef.current = false;
     const token = (live.current.runToken || 0) + 1;
     actions.setState({ runToken: token, busy: true, batch: null });
     actions.updateButtons();
@@ -423,9 +512,11 @@ export function useBatch() {
     actions.setDetail("");
     const size = parseInt(String(live.current.settings.pngLongSide), 10);
     const sizeFinite = isFinite(size) ? size : 1700;
+    const exportT0 = Date.now();
     evalJsx(`VB.prepareBatch(${sizeFinite})`, (result: string) => {
       if (token !== live.current.runToken) return;
       const r = parseResult(result);
+      const exportMs = Date.now() - exportT0;
       if (!r.ok) {
         recordBugReport("export", "failed", live.current.settings, 0);
         actions.setState({ busy: false });
@@ -455,7 +546,7 @@ export function useBatch() {
       restartingRef.current = false;
       staleFailedRef.current = false;
       const workers = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
-      actions.log("Batch start: " + count + " item(s), workers=" + workers);
+      actions.log("Batch start: " + count + " item(s), workers=" + workers + ", export " + exportMs + " ms (" + Math.round(exportMs / count) + " ms per item)");
       function beginParallelBatch() {
         if (token !== live.current.runToken) return;
         updateBatchStatus(undefined, batch);

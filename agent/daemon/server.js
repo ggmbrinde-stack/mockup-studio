@@ -22,7 +22,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { SITE, UA, writeStatus, parseArgs, launch, sanitizeProfile } = require('../core/lib');
+const { SITE, UA, writeJobStatus, writeJsonAtomic, parseArgs, launch, sanitizeProfile } = require('../core/lib');
 const { runJob, makeRunError } = require('../vectorizer/job');
 const { codeFingerprint } = require('./fingerprint');
 
@@ -122,14 +122,12 @@ async function main() {
 
   let writeInfo = (port) => {
     try {
-      const tmp = infoPath + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify({
+      writeJsonAtomic(infoPath, {
         time: Date.now(),
         pid: process.pid,
         browserPid: browser && browser.process ? browser.process().pid : null,
         port, profile, workers: maxWorkers, state: 'ready', token, fingerprint, stale
-      }), 'utf8');
-      fs.renameSync(tmp, infoPath);
+      });
     } catch (e) {}
   };
 
@@ -237,7 +235,7 @@ async function main() {
         // to statusPath (panel/run.js poll that file). This avoids long-held HTTP
         // connections and stuck run.js processes in parallel batches.
         if (idleTimer) { try { clearTimeout(idleTimer); } catch (e) {} idleTimer = null; }
-        try { writeStatus(statusPath, { state: 'launching', message: 'Accepted by warm Chrome daemon…', time: Date.now(), pid: process.pid, browserPid: browser && browser.process ? browser.process().pid : null, viaDaemon: true, warm: true }); } catch (e) {}
+        try { writeJobStatus(statusPath, { state: 'launching', message: 'Accepted by warm Chrome daemon…', time: Date.now(), pid: process.pid, browserPid: browser && browser.process ? browser.process().pid : null, viaDaemon: true, warm: true }); } catch (e) {}
         send(res, 202, { state: 'accepted', accepted: true, viaDaemon: true, pid: process.pid });
         (async () => {
           let page = null;
@@ -246,7 +244,7 @@ async function main() {
             await runJob(Object.assign({}, job, { statusPath, browser, page, reuse: true, viaDaemon: true, _ensurePage: async () => page, _resetPageForReuse: resetPageForReuse }));
           } catch (e) {
             const msg = e && e.message ? e.message : String(e);
-            try { writeStatus(statusPath, { state: 'error', message: msg, time: Date.now(), pid: process.pid, viaDaemon: true }); } catch (e2) {}
+            try { writeJobStatus(statusPath, { state: 'error', message: msg, time: Date.now(), pid: process.pid, viaDaemon: true }); } catch (e2) {}
             try { if (page && !page.isClosed()) await page.close(); page = null; } catch (e3) {}
           } finally {
             active--;

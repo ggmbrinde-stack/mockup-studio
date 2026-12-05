@@ -385,7 +385,8 @@ VB.agentStatus = function (statusPath) {
   } catch (e) { return ""; }
 };
 
-VB._agentStopPath = function (statusPath) {
+/* once: optional {daemonStop:false}; agentStopAll shares one so a Stop launches daemon-stop once. */
+VB._agentStopPath = function (statusPath, once) {
   try {
     var p = VB.agentPaths();
     var sp = statusPath;
@@ -406,8 +407,11 @@ VB._agentStopPath = function (statusPath) {
     try { var di2 = VB.readTextFile(p.work + "/agent-daemon.json"); if (di2) { var ds2 = VB.fromJSON(di2); daemonPid = ds2 ? parseInt(ds2.pid, 10) : 0; } } catch (eDp) { daemonPid = 0; }
     if (status.daemon === true || status.viaDaemon === true || (pids.length > 0 && daemonPid > 0 && (agentPid === daemonPid || browserPid === daemonPid))) {
       if (daemonPid > 0) {
-        var stopStarted = VB.agentStart("daemon-stop", "");
-        if (stopStarted !== "started") return stopStarted;
+        if (!once || !once.daemonStop) {
+          var stopStarted = VB.agentStart("daemon-stop", "");
+          if (stopStarted !== "started") return stopStarted;
+          if (once) once.daemonStop = true;
+        }
       } else {
         // Legacy cancellation may already have removed the pointer. Retain the known
         // process identities as a profile guard; never taskkill an unverified PID.
@@ -457,7 +461,8 @@ VB.agentStopAll = function () {
     var f = new Folder(p.work);
     if (f.exists) {
       var files = f.getFiles(function (x) { try { return /agent-status.*\.json$/i.test(x.name); } catch (e) { return false; } });
-      for (var i = 0; i < files.length; i++) { try { VB._agentStopPath(files[i].fsName); } catch (e1) {} }
+      var once = { daemonStop: false };
+      for (var i = 0; i < files.length; i++) { try { VB._agentStopPath(files[i].fsName, once); } catch (e1) {} }
     } else { VB._agentStopPath(p.status); }
     // best-effort: also stop warm daemon only if caller explicitly wants full stop? keep it; daemon-stop is cheap if not running.
     return "ok";

@@ -53,13 +53,37 @@ function findBrowser() {
   return '';
 }
 
+function sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
+/* tmp + rename. On Windows the rename fails (EPERM/EBUSY/EACCES) while a reader holds the
+   target open, which used to leave the final state stuck in the tmp file. Retry, then write
+   in place: a reader may see a torn file once, but never a lost state. Throws if all fail. */
+function writeJsonAtomic(file, obj) {
+  const text = JSON.stringify(obj);
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, text, 'utf8');
+  for (let i = 0; i < 10; i++) {
+    try { fs.renameSync(tmp, file); return; }
+    catch (e) { if (i < 9) sleepSync(25); }
+  }
+  try { fs.writeFileSync(file, text, 'utf8'); }
+  finally { try { fs.unlinkSync(tmp); } catch (e) { } }
+}
+
 function writeStatus(statusPath, payload) {
   try {
-    const tmp = statusPath + '.tmp';
-    const body = Object.assign({ time: Date.now(), pid: process.pid }, payload);
-    fs.writeFileSync(tmp, JSON.stringify(body), 'utf8');
-    fs.renameSync(tmp, statusPath);
+    if (!statusPath) return;
+    writeJsonAtomic(statusPath, Object.assign({ time: Date.now(), pid: process.pid }, payload));
   } catch (e) { }
+}
+
+/* For vectorize job writers (runJob, the daemon, run.js): once Stop has marked the file
+   'cancelled' the job goes quiet. Returns false, without writing, when it already reads 'cancelled'.
+   shortcut: check-then-write is not atomic; a write racing the Stop can still land once. */
+function writeJobStatus(statusPath, payload) {
+  try { if (JSON.parse(fs.readFileSync(statusPath, 'utf8')).state === 'cancelled') return false; } catch (e) { }
+  writeStatus(statusPath, payload);
+  return true;
 }
 
 function fail(statusPath, message, extra) {
@@ -198,6 +222,8 @@ module.exports = {
   findBrowser,
   clearStaleBrowserLock,
   writeStatus,
+  writeJsonAtomic,
+  writeJobStatus,
   fail,
   parseArgs,
   launch,

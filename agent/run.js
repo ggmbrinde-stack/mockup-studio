@@ -12,6 +12,8 @@ const path = require('path');
 const http = require('http');
 const cp = require('child_process');
 const { isStale } = require('./daemon/fingerprint');
+// Every write here is for this job's status file: never overwrite a Stop's 'cancelled'.
+const { writeJobStatus: writeStatus } = require('./lib');
 
 function parseArgs(argv) {
   const out = {};
@@ -25,16 +27,6 @@ function parseArgs(argv) {
     }
   }
   return out;
-}
-
-function writeStatus(statusPath, payload) {
-  try {
-    if (!statusPath) return;
-    const tmp = statusPath + '.tmp';
-    const body = Object.assign({ time: Date.now(), pid: process.pid }, payload);
-    fs.writeFileSync(tmp, JSON.stringify(body), 'utf8');
-    fs.renameSync(tmp, statusPath);
-  } catch (e) { }
 }
 
 function fail(statusPath, message, extra) {
@@ -142,8 +134,12 @@ function takeLock(lock, maxAgeMs, retry = true) {
   }
 }
 const sleep = ms => new Promise(res => setTimeout(res, ms));
-function waitingForRestart(args) {
+// Refreshes 'launching' so the panel's age check (180 s on s.time) never fires mid-restart.
+function markRestarting(args) {
   writeStatus(args.status, { state: 'launching', message: 'Waiting for Warm Chrome to restart (code updated)...', time: Date.now() });
+}
+function waitingForRestart(args) {
+  markRestarting(args);
   return sleep(900);
 }
 
@@ -190,14 +186,14 @@ async function restartStaleDaemon(args, info, infoPath, work, timeoutMs, deps) {
     const same = !!cur && cur.pid === info.pid && cur.token === info.token;
     if (same) failure = await drainAndStop(args, info, infoPath, work, deadline);
     // Another caller restarted it already when the record changed; start only if needed.
-    if (!failure && (same || !cur)) await (deps.startDaemon || startDaemon)(work, args.profile, info.workers || 1);
+    if (!failure && (same || !cur)) { markRestarting(args); await (deps.startDaemon || startDaemon)(work, args.profile, info.workers || 1); }
   } finally {
     try { fs.unlinkSync(lock); } catch (e) { }
   }
   if (failure) return failure;
   const until = Date.now() + 60000;
   // Wait while a daemon is starting or still stopping, so the retry sees the settled state.
-  for (let rec = readRecord(infoPath); rec && (!rec.port || rec.state === 'stopping') && rec.pid && daemonProcessAlive(rec) && Date.now() < until; rec = readRecord(infoPath)) await sleep(300);
+  for (let rec = readRecord(infoPath); rec && (!rec.port || rec.state === 'stopping') && rec.pid && daemonProcessAlive(rec) && Date.now() < until; rec = readRecord(infoPath)) { markRestarting(args); await sleep(300); }
   return tryDaemon(Object.assign({}, args, { staleRetry: true }), deps);
 }
 

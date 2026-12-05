@@ -29,7 +29,10 @@ const SUITES = [
      index.html + js/locales panel, which no longer loads since 3.0.0. The live card reads
      js/whats-new.js but takes its strings from modern-ui/src/locales. Re-point the suite there
      before re-adding it. */
-  { name: 'dead CSS', cmd: path.join(root, 'tools', 'verify-css.cjs') }
+  { name: 'dead CSS', cmd: path.join(root, 'tools', 'verify-css.cjs') },
+  { name: 'vectorization pipeline', cmd: path.join(root, 'tools', 'test-vectorization.cjs') },
+  { name: 'sign-in launcher', cmd: path.join(root, 'tools', 'test-sign-in-launcher.cjs') },
+  { name: 'daemon cancel', cmd: path.join(root, 'tools', 'test-daemon-cancel.cjs') }
 ];
 
 /* Syntax is the one thing every suite assumes and none of them checks. */

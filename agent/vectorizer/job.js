@@ -3,7 +3,7 @@
 */
 const fs = require('fs');
 const path = require('path');
-const { SITE, UA, writeStatus, launch } = require('../core/lib');
+const { SITE, UA, writeJobStatus, launch } = require('../core/lib');
 const exportOptions = require('./export-options');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -139,6 +139,29 @@ async function acceptSizeDialog(page) {
   }
 }
 
+/* Waits once for the site to either start processing or show its size dialog, instead of
+   polling for the dialog blindly (~3 s per item; the batch PNGs are capped below its limit).
+   The dialog can only appear before processing starts. Returns 'dialog', 'busy' or 'timeout'. */
+async function uploadOutcome(page, timeoutMs) {
+  try {
+    const handle = await page.waitForFunction(() => {
+      const shown = el => !!el && el.offsetParent !== null;
+      if (shown(document.getElementById('App-Progress-Dialog')) || shown(document.getElementById('App-ProgressLightbox'))) return 'busy';
+      const a = document.querySelector('.App-downloadLink');
+      if (a && /^\/images\/[^/#]+/.test((a.getAttribute('href') || '').split('#')[0])) return 'busy';
+      const dialog = Array.from(document.querySelectorAll('div,section,aside,form'))
+        .some(el => el.offsetParent && /megapixel|megapíxel|size limit|limite de tamanho/i.test(el.innerText || ''));
+      return dialog ? 'dialog' : false;
+    }, { timeout: timeoutMs, polling: 150 });
+    return await handle.jsonValue();
+  } catch (e) {
+    return 'timeout';
+  }
+}
+
+// Thrown by report() when Stop has marked the status 'cancelled': runJob ends quietly.
+const CANCELLED = { cancelled: true };
+
 async function runJob(opts) {
   const png = opts.png;
   const outDir = opts.out;
@@ -147,6 +170,11 @@ async function runJob(opts) {
   const timeout = parseInt(opts.timeout, 10) || 5 * 60 * 1000;
   const debugDir = opts.debug || '';
   const runT0 = Date.now();
+  // Optional per-stage ms in the done status, for reading one real batch (S6).
+  const timings = {};
+  let lapT = runT0;
+  const lap = name => { const now = Date.now(); timings[name] = now - lapT; lapT = now; };
+  const report = body => { if (!writeJobStatus(statusPath, body)) throw CANCELLED; };
 
   if (!png || !outDir || !profile || !statusPath) throw new Error('missing --png/--out/--profile/--status');
   if (!fs.existsSync(png)) throw new Error('input PNG not found: ' + png);
@@ -167,13 +195,13 @@ async function runJob(opts) {
 
   try {
     if (!browser) {
-      writeStatus(statusPath, { state: 'launching' });
+      report({ state: 'launching' });
       browser = await Promise.race([
         launch({ profile, headless: true }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('Chrome launch timed out (60s). Close other Chrome windows using this profile or restart Chrome.')), 60000))
       ]);
     } else {
-      writeStatus(statusPath, { state: 'launching', warm: true });
+      report({ state: 'launching', warm: true });
     }
 
     if (!page) {
@@ -200,27 +228,37 @@ async function runJob(opts) {
     // jobs/pages; we capture the SVG via per-page CDP Fetch interception below.
     onDialog = async d => { try { await d.dismiss(); } catch (e) { } };
     page.on('dialog', onDialog);
+    lap('launchMs');
 
-    writeStatus(statusPath, { state: 'loading' });
+    report({ state: 'loading' });
     await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForSelector('#FileInput-Field', { timeout: 30000 });
+    lap('loadMs');
 
-    writeStatus(statusPath, { state: 'uploading' });
+    report({ state: 'uploading' });
     const input = await page.$('#FileInput-Field');
     await input.uploadFile(png);
+    lap('uploadMs');
 
-    // Give the site a moment to complain about the size and accept its reduction.
+    // Accept the site's size reduction if it asks; otherwise go on as soon as it is processing.
     let sizeDialog = false;
-    for (let i = 0; i < 10 && !sizeDialog; i++) {
-      sizeDialog = await acceptSizeDialog(page);
-      if (!sizeDialog) await sleep(300);
+    const outcome = await uploadOutcome(page, 3000);
+    if (outcome === 'dialog') {
+      // Its OK button may render a moment after the text.
+      for (let i = 0; i < 10 && !sizeDialog; i++) {
+        sizeDialog = await acceptSizeDialog(page);
+        if (!sizeDialog) await sleep(300);
+      }
+    } else if (outcome === 'timeout') {
+      sizeDialog = await acceptSizeDialog(page); // one last look, as the old poll's final try
     }
+    lap('dialogMs');
     if (sizeDialog) {
       console.error('accepted the site size dialog: the upload was above its input limit');
       await saveShot(page, debugDir, 'size-dialog.png');
     }
 
-    writeStatus(statusPath, { state: 'vectorizing' });
+    report({ state: 'vectorizing' });
     try {
       // polling: background pages get no requestAnimationFrame, so the default
       // rAF polling never fires for the second parallel item.
@@ -242,6 +280,7 @@ async function runJob(opts) {
         }, { timeout: 30000, polling: 250 });
       } catch (e2) { }
     }
+    lap('vectorizeMs');
 
     try {
       const siteError = await page.evaluate(() => {
@@ -253,11 +292,11 @@ async function runJob(opts) {
       if (siteError) {
         await saveShot(page, debugDir, 'site-error.png');
         const err = { state: 'error', message: 'vectorizer.ai could not process the image (site error).' };
-        writeStatus(statusPath, err); return err;
+        report(err); return err;
       }
-    } catch (e) { }
+    } catch (e) { if (e === CANCELLED) throw e; }
 
-    writeStatus(statusPath, { state: 'result' });
+    report({ state: 'result' });
 
     // The result page swaps its DOM shortly after the progress overlay disappears,
     // and with several pages running at once that swap lags. Poll briefly instead of
@@ -281,18 +320,23 @@ async function runJob(opts) {
           ? 'The image was above vectorizer.ai\'s size limit. It was reduced to fit, but no download appeared - try a smaller PNG size in Settings.'
           : 'Download link not found.'
       };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
 
     let target = link;
     // Stay on the host the page is on: a profile may use a locale subdomain such as pt.vectorizer.ai.
     try { target = new URL(link, isSiteHost(page.url()) ? page.url() : SITE).href; } catch (e) { }
+    lap('resultMs');
+    // S12: is the page already on the result URL, which would make this goto a reload?
+    // Also in the done status: Warm Chrome's console goes nowhere. Paths only: no query or tokens.
+    const resultGoto = pathOf(page.url()) + ' -> ' + pathOf(target);
+    console.error('result page: ' + resultGoto);
     try { await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 }); }
     catch (e) { console.error('goto download page failed: ' + e.message); }
 
     if (isLoginPage(page.url()) || /\/support|\/pricing/i.test(page.url())) {
       const err = { state: 'loginRequired', message: LOGIN_REQUIRED };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
 
     const pageState = await waitForExportPage(page, 30000);
@@ -302,15 +346,16 @@ async function runJob(opts) {
     if (pageState === 'login') {
       await saveShot(page, debugDir, 'login-required.png');
       const err = { state: 'loginRequired', message: LOGIN_REQUIRED };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
     if (pageState !== 'ready') {
       await saveShot(page, debugDir, 'no-export-button.png');
       const err = { state: 'error', message: 'Download page did not load.' };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
 
-    writeStatus(statusPath, { state: 'downloading' });
+    lap('downloadPageMs');
+    report({ state: 'downloading' });
     const svgPath = path.join(outDir, 'vectorizer_export_' + runStamp + '.svg');
     let fetchResolve;
     const fetchPromise = new Promise((resolve, reject) => {
@@ -328,7 +373,7 @@ async function runJob(opts) {
     } catch (e) {
       try { await client.send('Fetch.disable'); } catch (e2) {}
       const err = { state: 'error', message: 'Fetch.enable failed: ' + (e && e.message ? e.message : e) };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
 
     // Put the panel's export choices into the site's Download form before asking
@@ -341,12 +386,14 @@ async function runJob(opts) {
       if (vx) {
         const r = await exportOptions.applyExportOptions(page, vx);
         exportApplied = { preset: vx.preset, applied: r.applied.length, missing: r.missing, values: r.values };
-        writeStatus(statusPath, { state: 'downloading', exportApplied });
+        report({ state: 'downloading', exportApplied });
         if (r.missing.length) console.error('Export options not on the page: ' + r.missing.join(', '));
       }
     } catch (e) {
+      if (e === CANCELLED) throw e;
       console.error('Export options failed: ' + (e && e.message ? e.message : e));
     }
+    lap('exportOptionsMs');
 
     await page.evaluate(() => {
       const btn = document.querySelector('button.export_download_button') || document.querySelector('a.App-downloadLink');
@@ -372,29 +419,34 @@ async function runJob(opts) {
     if (raced.kind === 'login' || isLoginPage(page.url()) || /\/support|\/pricing/i.test(page.url())) {
       await saveShot(page, debugDir, 'login-required.png');
       const err = { state: 'loginRequired', message: LOGIN_REQUIRED };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
     if (raced.kind === 'noSvg') {
       await saveShot(page, debugDir, 'no-svg.png');
       const err = { state: 'error', message: raced.message };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
     if (raced.kind !== 'file') {
       const err = { state: 'error', message: 'No download started. The site layout may have changed.' };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
     const result = raced.path;
 
     if (!result || !fs.existsSync(svgPath) || fs.statSync(svgPath).size === 0) {
       await saveShot(page, debugDir, 'no-download.png');
       const err = { state: 'error', message: 'The download did not finish writing.' };
-      writeStatus(statusPath, err); return err;
+      report(err); return err;
     }
 
-    const done = { state: 'done', svgPath, elapsedMs: Date.now() - runT0, warm: !!opts.browser, viaDaemon: !!opts.viaDaemon };
+    lap('downloadMs');
+    const done = { state: 'done', svgPath, elapsedMs: Date.now() - runT0, warm: !!opts.browser, viaDaemon: !!opts.viaDaemon, timings, resultGoto };
     if (exportApplied) done.exportApplied = exportApplied;
-    writeStatus(statusPath, done);
+    report(done);
     return done;
+  } catch (e) {
+    if (e !== CANCELLED) throw e;
+    console.error('status reads cancelled: the job stopped without writing');
+    return { state: 'cancelled' };
   } finally {
     if (fetchTimer) { try { clearTimeout(fetchTimer); } catch (e) {} fetchTimer = null; }
     try { if (client) { try { await client.send('Fetch.disable'); } catch (e) {} try { client.detach(); } catch (e) {} } } catch (e) {}

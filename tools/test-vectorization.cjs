@@ -62,17 +62,18 @@ function host(selection) {
 }
 
 function panel(h, options = {}) {
-  const history = [], events = [], placements = [], launches = [], pendingLaunch = [], reports = [];
+  const history = [], events = [], placements = [], launches = [], pendingLaunch = [], pendingPlace = [], reports = [], logs = [];
   let daemonStarts = 0;
   const live = {
-    runToken: 0, busy: false, waiting: false, login: false, batch: null,
+    runToken: options.runToken || 0, busy: false, waiting: false, login: false, batch: null,
+    update: { channel: 'stable', targets: [], selectedId: '', backups: [], installedCommit: '', selectedBackup: '', available: false, checking: false, downloading: false, staged: false, remoteVersion: '', stagedVersion: '', current: '', statusText: '', notes: '', needsRestart: false, hasBackups: false },
     bridgeFolder: 'C:/test', agentPaths: { run: 'run', profile: 'profile', out: 'out' },
     daemon: { port: 9999, token: 'test' },
     settings: { pngLongSide: 1700, batchWorkers: options.workers || 2, warmDaemon: !!options.warm, hideOriginal: true },
   };
   const actions = {
     live, t: (key) => key, fmtElapsed: (n) => String(n),
-    log() {}, setStatus(s) { live.status = s; }, setDetail(s) { live.detail = s; },
+    log(m) { logs.push(m); }, setStatus(s) { live.status = s; }, setDetail(s) { live.detail = s; },
     setState(patch) { Object.assign(live, patch); }, updateButtons() {},
     addHistory(type, name, success, detail) { history.push({ type, name, success, detail }); },
     events: { emit(name, data) { events.push({ name, data }); } },
@@ -86,6 +87,7 @@ function panel(h, options = {}) {
       else later(() => cb(resultMode === 'launchError' ? 'launch error' : 'started'));
       return;
     }
+    if (script.startsWith('VB.agentStatus') && options.status) return later(() => cb(JSON.stringify(options.status(script))));
     if (script.startsWith('VB.agentStatus')) return later(() => cb(JSON.stringify(resultMode === 'agentError'
       ? { state: 'error', message: 'agent failed', time: Date.now() }
       : { state: 'done', svgPath: 'C:/test/out.svg', time: Date.now() })));
@@ -93,7 +95,9 @@ function panel(h, options = {}) {
       const encoded = JSON.parse(script.slice('VB.placeSVG('.length, -1));
       const payload = JSON.parse(decodeURIComponent(encoded));
       placements.push(payload);
-      return later(() => cb(JSON.stringify(resultMode === 'placeError' ? { ok: false, error: 'docChanged' } : { ok: true, embedded: true })));
+      const reply = () => cb(JSON.stringify(resultMode === 'placeError' ? { ok: false, error: 'docChanged' } : { ok: true, embedded: true }));
+      if (options.deferPlace) return void pendingPlace.push(reply);
+      return later(reply);
     }
     if (script.startsWith('VB.restoreBatchNotes')) return later(() => cb(h.VB.restoreBatchNotes()));
     if (script.startsWith('VB.daemonStatus')) return later(() => cb(JSON.stringify(options.daemonStatus ? options.daemonStatus() : { state: 'ready', workers: 2, port: 9999, token: 'test' })));
@@ -122,7 +126,7 @@ function panel(h, options = {}) {
     recordBugReport: (stage, code) => reports.push({ stage, code }),
   });
   const hook = module.exports.useBatch();
-  return { hook, live, history, events, placements, launches, pendingLaunch, reports, setMode: (m) => { resultMode = m; }, daemonStarts: () => daemonStarts };
+  return { hook, live, history, events, placements, launches, pendingLaunch, pendingPlace, reports, logs, setMode: (m) => { resultMode = m; }, daemonStarts: () => daemonStarts };
 }
 
 function item(left, top, width, height) { return { box: { left, top, width, height } }; }
@@ -179,6 +183,143 @@ for (const warm of [false, true]) {
   run(p);
   assert.equal(summary(p).success, true, 'staleFailed is reset at batch start');
   console.log('ok a stale Warm Chrome that never restarts fails the batch once, without re-arming');
+}
+
+for (const [label, stuck, detail] of [
+  // A lost "done" (the write never landed): the status file freezes at its last state.
+  ['frozen status', (now) => ({ state: 'downloading', time: 1 }), 'stuck: downloading'],
+  // A run that keeps writing but never finishes: the per-item watchdog ends it.
+  ['endless run', (now) => ({ state: 'vectorizing', time: now }), 'stuck: vectorizing (time limit)'],
+  // 'launching' rewritten forever: its s.time age check never fires, the launch limit does.
+  ['endless launch', (now) => ({ state: 'launching', time: now }), 'stuck: launching (time limit)'],
+]) {
+  let clock = Date.now();
+  class FakeDate extends Date { static now() { return clock += 5000; } }
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  const p = panel(h, {
+    workers: 1, Date: FakeDate,
+    status: (script) => script.includes('-0.json') ? stuck(clock) : { state: 'done', svgPath: 'C:/test/out.svg', time: clock },
+  });
+  run(p); // flush() throws if the stuck item kept polling forever
+  const failed = p.history.filter((v) => v.type === 'batchFailed' && v.name.startsWith('#'));
+  assert.deepEqual(failed.map((v) => v.name + ' ' + v.detail), ['#1 ' + detail]);
+  assert.deepEqual(p.placements.map((v) => v.batchIndex), [1], 'the stuck item is never placed, so its original stays visible');
+  assert.equal(summary(p).success, false);
+  assert.deepEqual(p.reports, [{ stage: 'agent', code: 'timeout' }]);
+  assert.equal(p.live.batch, null, 'the batch finished');
+  console.log('ok ' + label + ': the stuck item fails and the batch continues');
+}
+
+{
+  // A slow but healthy run: 120 s waiting for a slot in 'launching', 250 s vectorizing, then done.
+  // 370 s in total is past the 360 s watchdog, which must not count the launching phase.
+  let clock = Date.now(), first = 0;
+  class FakeDate extends Date { static now() { return clock += 5000; } }
+  const p = panel(host([item(1, 20, 10, 10)]), {
+    Date: FakeDate,
+    status: () => {
+      const t = clock - (first = first || clock);
+      if (t < 120000) return { state: 'launching', time: clock };
+      if (t < 370000) return { state: 'vectorizing', time: clock };
+      return { state: 'done', svgPath: 'C:/test/out.svg', time: clock };
+    },
+  });
+  run(p);
+  assert.equal(p.placements.length, 1, JSON.stringify(p.history.at(-1)));
+  assert.equal(summary(p).success, true);
+  console.log('ok a slow healthy run (120 s launching + 250 s vectorizing) is placed, not timed out');
+}
+
+{
+  // S4: a finished Warm Chrome run frees its slot at once, so with one worker item 2 is posted
+  // while item 1 is still being placed. Placements still go one at a time, in item order.
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  let posts = 0;
+  const p = panel(h, {
+    warm: true, workers: 1, deferPlace: true,
+    xhr: () => { posts++; return { status: 202 }; },
+    status: () => ({ state: 'done', svgPath: 'C:/test/out.svg', time: Date.now(), viaDaemon: true, warm: true }),
+  });
+  p.hook.vectorize(); flush();
+  assert.equal(p.placements.length, 1, 'item 1 is being placed');
+  assert.equal(posts, 2, 'item 2 was sent to Warm Chrome before item 1 was placed');
+  assert.equal(p.live.busy, true);
+  p.pendingPlace.shift()(); flush();
+  assert.equal(p.live.batch !== null, true, 'the batch waits for item 2 to be placed');
+  assert.equal(p.live.busy, true, 'still busy while a placement is pending');
+  assert.deepEqual(p.placements.map((v) => v.batchIndex), [0, 1]);
+  assert.equal(p.pendingPlace.length, 1, 'one placement in flight at a time');
+  p.pendingPlace.shift()(); flush();
+  assert.equal(p.live.batch, null);
+  assert.equal(summary(p).success, true);
+  console.log('ok a done Warm Chrome run frees its slot before placement; placements stay serial and in order');
+}
+
+{
+  // A one-shot run writes 'done' before its Chrome closes and frees the profile: the next
+  // one-shot launch waits for the place callback (one Chrome per profile).
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  const p = panel(h, { workers: 1, deferPlace: true });
+  p.hook.vectorize(); flush();
+  assert.equal(p.placements.length, 1);
+  assert.equal(p.launches.length, 1, 'no second one-shot Chrome while item 1 is placed');
+  p.pendingPlace.shift()(); flush();
+  assert.equal(p.launches.length, 2, 'item 2 launches after the place callback');
+  p.pendingPlace.shift()(); flush();
+  assert.equal(summary(p).success, true);
+  console.log('ok a one-shot run keeps its slot until placed, so the profile is never shared');
+}
+
+{
+  // A placeSVG callback lost in one batch must not block the placements of the next batch.
+  const h = host([item(1, 20, 10, 10)]);
+  const p = panel(h, { workers: 1, deferPlace: true });
+  p.hook.vectorize(); flush();
+  assert.equal(p.pendingPlace.length, 1);
+  p.pendingPlace.length = 0; // the callback never arrives
+  p.live.batch.cancelled = true; p.live.runToken++; p.live.batch = null; p.live.busy = false; p.live.waiting = false;
+  p.hook.vectorize(); flush();
+  assert.equal(p.placements.length, 2, 'the next batch placed its item');
+  p.pendingPlace.shift()(); flush();
+  assert.equal(summary(p).success, true);
+  console.log('ok a lost placement callback does not block the next batch');
+}
+
+{
+  // S6: timings are optional. With them the log shows the split; without them (older agent) it still logs.
+  const withT = panel(host([item(1, 20, 10, 10)]), {
+    status: () => ({ state: 'done', svgPath: 'C:/test/out.svg', time: Date.now(), elapsedMs: 9000, warm: true,
+      timings: { loadMs: 1200, uploadMs: 300, dialogMs: 40, vectorizeMs: 6000, downloadMs: 500 }, resultGoto: 'a -> b' }),
+  });
+  run(withT);
+  const line = withT.logs.find((m) => /^Item 1 timings:/.test(m));
+  assert.match(line, /load 1200 ms, upload 300 ms, size check 40 ms, vectorize 6000 ms, download 500 ms, agent total 9000 ms, place \d+ ms \(warm\) \| result page a -> b/);
+  const without = panel(host([item(1, 20, 10, 10)]));
+  run(without);
+  assert.match(without.logs.find((m) => /^Item 1 timings:/.test(m)), /^Item 1 timings: place \d+ ms$/);
+  assert.equal(summary(without).success, true);
+  assert.match(without.logs.find((m) => /^Batch start:/.test(m)), /export \d+ ms \(\d+ ms per item\)/);
+  console.log('ok timings are logged when present and optional when absent');
+}
+
+{
+  // Run tokens are seeded from the clock, so a reopened panel never reuses a status file name.
+  const seed = fs.readFileSync(path.join(root, 'modern-ui/src/context/core-context.tsx'), 'utf8');
+  assert.match(seed, /runToken: Date\.now\(\),/);
+  const paths = [];
+  for (const runToken of [Date.now(), Date.now() + 1]) {
+    const p = panel(host([item(1, 20, 10, 10)]), { runToken });
+    run(p);
+    paths.push(JSON.parse(p.launches[0].slice(p.launches[0].lastIndexOf(', ') + 2, -1)));
+  }
+  assert.notEqual(paths[0], paths[1]);
+  for (const sp of paths) {
+    assert.match(sp, /^C:\/test\/agent-status-\d{13,}-0\.json$/);
+    assert(sp.indexOf('agent-status') >= 0 && /\.json$/i.test(sp), 'host _isSafeStatusPath');
+    assert(/agent-status.*\.json$/i.test(sp.split('/').pop()), 'host agentStopAll');
+    assert(/^agent-status.*\.json$/.test(sp.split('/').pop()), 'updater status-file filter');
+  }
+  console.log('ok run tokens from the clock give unique status files that still match the host and updater filters');
 }
 
 for (const mode of ['agentError', 'placeError', 'launchError']) {
@@ -298,7 +439,7 @@ for (const warm of [false, true]) {
   const paused = (code, headers, extra) => Object.assign({ requestId: 'r1', resourceType: 'Document', request: { url: DOWNLOAD }, responseStatusCode: code, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) }, extra);
 
   // host: where the site redirects this profile (a pt profile lands on pt.vectorizer.ai).
-  function fakeRun(ev, body, host = 'https://vectorizer.ai') {
+  function fakeRun(ev, body, host = 'https://vectorizer.ai', opts = {}) {
     const client = new EventEmitter();
     client.calls = [];
     client.send = async (method) => { client.calls.push(method); return method === 'Fetch.getResponseBody' ? body : {}; };
@@ -311,19 +452,29 @@ for (const warm of [false, true]) {
       goto: async (u) => { gotos.push(u); url = u.replace('https://vectorizer.ai', host); }, url: () => url,
       waitForSelector: async () => {}, $: async () => ({ uploadFile: async () => {} }),
       // The progress wait resolves; the login watcher only fires if the page really moved.
-      waitForFunction: (fn) => String(fn).includes('App-Progress-Dialog') ? Promise.resolve() : new Promise(() => {}),
+      // uploadOutcome: the site shows its size dialog only when opts.dialog is set.
+      waitForFunction: (fn) => String(fn).includes('megapixel') ? Promise.resolve({ jsonValue: async () => opts.dialog ? 'dialog' : 'busy' })
+        : String(fn).includes('App-Progress-Dialog') ? Promise.resolve() : new Promise(() => {}),
       evaluate: async (fn) => {
         const src = String(fn);
-        if (src.includes('megapixel')) return true;
+        if (src.includes('megapixel')) { client.calls.push('acceptSizeDialog'); return !!opts.dialog; }
         if (src.includes('TASK ERROR')) return false;
-        if (src.includes('links[0]')) return '/images/abc123';
+        if (src.includes('applyWritesInPage')) {
+          if (opts.cancelAtExport) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 })); // Stop pressed
+          return { applied: [], missing: [], values: {} };
+        }
+        if (src.includes('links[0]')) {
+          if (opts.cancelAtResult) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 })); // Stop pressed
+          return '/images/abc123';
+        }
         if (src.includes('btn.click()')) { setImmediate(() => client.emit('Fetch.requestPaused', ev)); return undefined; }
         return { ready: true, href: url };
       },
     };
     const statusPath = path.join(temp, 'agent-status-' + Math.random().toString(36).slice(2) + '.json');
-    return runJob({ png, out: path.join(temp, 'out'), profile: temp, statusPath, work: path.join(temp, 'none'), browser: {}, page })
-      .then(result => ({ result, calls: client.calls, gotos, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')) }));
+    const outDir = path.join(temp, 'out-' + Math.random().toString(36).slice(2));
+    return runJob({ png, out: outDir, profile: temp, statusPath, work: path.join(temp, 'none'), browser: {}, page, exportOptions: opts.exportOptions })
+      .then(result => ({ result, calls: client.calls, gotos, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')), svgs: fs.readdirSync(outDir).filter((n) => n.endsWith('.svg')) }));
   }
 
   try {
@@ -348,6 +499,36 @@ for (const warm of [false, true]) {
     assert.equal(fs.readFileSync(good.result.svgPath, 'utf8'), svg);
     assert(good.calls.includes('Fetch.fulfillRequest'));
     console.log('ok download 200 SVG is written and the run is done');
+
+    // T7: no size dialog. The run goes on as soon as the site is processing: no blind 3 s poll.
+    const t0 = Date.now();
+    const quick = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false });
+    assert.equal(quick.result.state, 'done', JSON.stringify(quick.result));
+    assert(!quick.calls.includes('acceptSizeDialog'), 'no dialog lookups when the site is already processing');
+    assert(Date.now() - t0 < 1500, 'no fixed size-dialog wait: ' + (Date.now() - t0) + ' ms');
+    for (const k of ['launchMs', 'loadMs', 'uploadMs', 'dialogMs', 'vectorizeMs', 'resultMs', 'downloadPageMs', 'exportOptionsMs', 'downloadMs']) {
+      assert.equal(typeof quick.status.timings[k], 'number', 'timings.' + k);
+    }
+    assert.equal(quick.status.resultGoto, '/ -> /images/abc123', 'paths only, no host, query or token');
+    const shown = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { dialog: true });
+    assert.equal(shown.result.state, 'done');
+    assert.deepEqual(shown.calls.filter((c) => c === 'acceptSizeDialog'), ['acceptSizeDialog'], 'a shown dialog is accepted once');
+    // R4b: Stop marks the status 'cancelled' mid-run: the job stops there and never overwrites it.
+    const stopped = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { cancelAtResult: true });
+    assert.equal(stopped.result.state, 'cancelled');
+    assert.equal(stopped.status.state, 'cancelled', 'the Stop marker survives');
+    assert.equal(stopped.status.time, 1, 'not rewritten');
+    assert(!stopped.calls.includes('Fetch.enable'), 'no download after the Stop');
+    // A Stop during the export options must not be swallowed there: no click, no orphan SVG.
+    const vxFile = path.join(temp, 'export-options.json');
+    fs.writeFileSync(vxFile, '{}');
+    const lateStop = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { cancelAtExport: true, exportOptions: vxFile });
+    assert.equal(lateStop.result.state, 'cancelled', JSON.stringify(lateStop.result));
+    assert.equal(lateStop.status.time, 1, 'the Stop marker is not rewritten');
+    assert.deepEqual(lateStop.svgs, [], 'no SVG written after the Stop');
+    assert(!lateStop.calls.includes('Fetch.fulfillRequest'), 'the download was never captured');
+    console.log('ok R4b: a job that sees cancelled stops writing and never overwrites it, even during export options');
+    console.log('ok T7: no size dialog means no wait; a shown dialog is still accepted; the done status carries timings');
 
     // CDP urlPattern: * matches any run of characters, ? one character.
     const glob = (pattern, url) => new RegExp('^' + pattern.split('*').map(part => part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\?/g, '.')).join('.*') + '$').test(url);

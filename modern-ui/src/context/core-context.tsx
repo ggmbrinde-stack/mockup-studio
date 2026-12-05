@@ -247,7 +247,8 @@ export function CoreProvider({ children }: { children: ReactNode }) {
     },
     updateArmed: false,
     updateRestoreArmed: false,
-    runToken: 0,
+    // Seeded from the clock so status file names never repeat across panel sessions.
+    runToken: Date.now(),
     bridgeFolder: "",
     batch: null,
     selection: null,

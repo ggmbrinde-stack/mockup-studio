@@ -24,6 +24,24 @@ Fresh start for Claude Code on **2026-12-03**. Earlier Codex-era checkpoints are
   Reviewer lows for later: half-deleted backup orphan (L1), stale restore list after an update (L2),
   "Update to v" label during a restore download (L3). Plan item 9 (remember owner channel) skipped.
 
+## Update 2026-12-05
+
+- Goal set by the user: reliability and speed of the vectorize pipeline before features
+  (`docs/ROADMAP.md`, Stability plan). Stability audit in the session notes
+  (`stability-audit-2026-12-05.md`).
+- **Stability steps 1-5 done**, each Reviewer-approved and synced to the installed CEP copy:
+  1. test-vectorization fixed; verify-all now runs 9 checks incl. the pipeline suites (~79 s).
+  2. `writeJsonAtomic` in `agent/core/lib.js` (rename retries + direct-write fallback) for job status,
+     `agent-daemon.json` and ctl's stopping hint.
+  3. Stalled items fail as `stuck: <state>` (330 s no change, 6 min watchdog paused while
+     starting/launching, 10 min launch limit); `runToken` seeded from `Date.now()`.
+  4. Optional per-stage `timings` in the done status and "Item N timings" log lines; no blind size-dialog
+     wait; Warm Chrome slots freed on done with a one-at-a-time place queue.
+  5. One `daemon-stop` per Stop; jobs stop writing (and never download) once their status is `cancelled`
+     (`writeJobStatus`).
+- Not verified: a real Illustrator batch and Stop after these steps (needs a full Illustrator restart);
+  Reviewer M1 of step 2 (ExtendScript read share mode).
+
 ## Current state (checked 2026-12-03)
 
 - **Checkout:** `C:\Users\User\Videos\GGM\repos\mockup-studio`, branch `experimental` (renamed from

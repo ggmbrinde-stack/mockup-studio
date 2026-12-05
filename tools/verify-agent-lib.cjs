@@ -6,7 +6,33 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { clearStaleBrowserLock } = require('../agent/core/lib');
+const { spawn } = require('child_process');
+const { clearStaleBrowserLock, writeStatus, writeJsonAtomic, writeJobStatus } = require('../agent/core/lib');
+
+/* Holds `file` open for reading in another process, without delete sharing, the way the
+   panel's status reads can (that blocks the tmp -> status rename on Windows). Resolves once open. */
+function holdOpen(file, share, ms) {
+  const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "$f=[IO.File]::Open($env:HOLD_FILE,'Open','Read',$env:HOLD_SHARE); [Console]::Out.WriteLine('open'); " +
+    "[Console]::Out.Flush(); Start-Sleep -Milliseconds ([int]$env:HOLD_MS); $f.Close()"],
+    { env: Object.assign({}, process.env, { HOLD_FILE: file, HOLD_SHARE: share, HOLD_MS: String(ms) }), windowsHide: true });
+  const exited = new Promise(r => ps.on('exit', r));
+  const opened = new Promise((resolve, reject) => {
+    ps.stdout.on('data', d => { if (/open/.test(String(d))) resolve(); });
+    ps.on('exit', code => reject(new Error('reader exited before opening (code ' + code + ')')));
+  });
+  return { opened, exited };
+}
+
+function renameBlocked(file) {
+  const probe = file + '.probe';
+  fs.writeFileSync(probe, '{}');
+  try { fs.renameSync(probe, file); return false; }
+  catch (e) { fs.unlinkSync(probe); return true; }
+}
+
+function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+function leftovers(dir) { return fs.readdirSync(dir).filter(n => /\.tmp$|\.probe$/.test(n)); }
 
 let failures = 0;
 async function check(name, fn) {
@@ -50,6 +76,46 @@ function profileWithPort(port) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-lock2-'));
     assert.strictEqual(await clearStaleBrowserLock(dir), false);
   });
+
+  await check("a job status write never overwrites a Stop's cancelled", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-cancel-'));
+    const file = path.join(dir, 'agent-status-1-0.json');
+    assert.strictEqual(writeJobStatus(file, { state: 'loading' }), true, 'no file yet: writes');
+    assert.strictEqual(writeJobStatus(file, { state: 'vectorizing' }), true);
+    fs.writeFileSync(file, JSON.stringify({ state: 'cancelled', time: 1 }));
+    assert.strictEqual(writeJobStatus(file, { state: 'done', svgPath: 'x.svg' }), false);
+    assert.strictEqual(writeJobStatus(file, { state: 'error', message: 'late' }), false);
+    assert.strictEqual(readJson(file).state, 'cancelled');
+    assert.deepStrictEqual(leftovers(dir), []);
+  });
+
+  if (process.platform === 'win32') {
+    await check('a final status lands while a reader briefly holds the file (rename retry)', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-status-'));
+      const file = path.join(dir, 'agent-status-1-0.json');
+      writeStatus(file, { state: 'downloading' });
+      const reader = holdOpen(file, 'Read', 60);
+      await reader.opened;
+      assert.strictEqual(renameBlocked(file), true, 'the held reader should block a plain rename');
+      writeStatus(file, { state: 'done', svg: 'x.svg' });
+      await reader.exited;
+      assert.strictEqual(readJson(file).state, 'done');
+      assert.deepStrictEqual(leftovers(dir), []);
+    });
+
+    await check('a final status lands while a reader holds the file longer (direct-write fallback)', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-status2-'));
+      const file = path.join(dir, 'agent-daemon.json');
+      writeJsonAtomic(file, { state: 'ready' });
+      const reader = holdOpen(file, 'ReadWrite', 1500);
+      await reader.opened;
+      assert.strictEqual(renameBlocked(file), true, 'the held reader should block a plain rename');
+      writeJsonAtomic(file, { state: 'stopping' });
+      assert.strictEqual(readJson(file).state, 'stopping');
+      await reader.exited;
+      assert.deepStrictEqual(leftovers(dir), []);
+    });
+  }
 
   console.log(failures ? '\n' + failures + ' check(s) failed' : '\nAll agent-lib checks passed');
   process.exit(failures ? 1 : 0);

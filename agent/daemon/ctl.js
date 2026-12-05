@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
-const { parseArgs } = require('../core/lib');
+const { parseArgs, writeJsonAtomic } = require('../core/lib');
 const { isStale } = require('./fingerprint');
 
 function infoPathFor(args) {
@@ -35,9 +35,8 @@ function removeIfSame(p, info) {
 function markStopping(p, info) {
   const current = readInfo(p);
   if (!current || current.pid !== info.pid || current.token !== info.token) return;
-  const tmp = p + '.stopping-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify({ ...current, state: 'stopping', time: Date.now() }));
-  fs.renameSync(tmp, p);
+  // Only a hint for the host: a failed write must not skip the /stop that follows.
+  try { writeJsonAtomic(p, { ...current, state: 'stopping', time: Date.now() }); } catch (e) { }
 }
 async function waitForExit(info, timeoutMs) {
   if (!hasProcessIdentity(info)) return false;
