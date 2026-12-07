@@ -19,24 +19,69 @@ function freeSlot(b: any, j: any) {
   b.active = Math.max(0, (b.active || 0) - 1);
 }
 
+/* PERF log lines (all values in ms): grep-friendly "key=value", one per placed item, one at batch
+   start and one batch summary. Every field is optional: an older host sends no exportSteps, an
+   older agent no timings, and the line just leaves those keys out. */
+const EXPORT_STEPS: [string, string][] = [
+  ["tagMs", "tag"], ["prepMs", "prep"], ["addMs", "add"], ["duplicateMs", "duplicate"], ["activateMs", "activate"],
+  ["fitMs", "fit"], ["exportMs", "png"], ["clearMs", "clear"], ["closeMs", "close"], ["reactivateMs", "reactivate"],
+];
 const AGENT_STAGES: [string, string][] = [
-  ["launchMs", "launch"], ["loadMs", "load"], ["uploadMs", "upload"], ["dialogMs", "size check"],
-  ["vectorizeMs", "vectorize"], ["resultMs", "result"], ["downloadPageMs", "download page"],
-  ["exportOptionsMs", "export options"], ["downloadMs", "download"],
+  ["launchMs", "launch"], ["loadMs", "load"], ["uploadMs", "upload"], ["dialogMs", "sizecheck"],
+  ["vectorizeMs", "vectorize"], ["resultMs", "result"], ["downloadPageMs", "downloadpage"],
+  ["exportOptionsMs", "exportoptions"], ["downloadMs", "download"],
 ];
 
-/* One log line per placed item: the agent's own stages (optional, older agents send none),
-   the panel-side wait before the agent ran, and the placement. */
-function timingLine(j: any, placeMs: number): string {
+const num = (v: any): number | null => (typeof v === "number" && isFinite(v) ? Math.max(0, Math.round(v)) : null);
+const kv = (stages: Record<string, number>): string => Object.keys(stages).map((k) => k + "=" + stages[k]).join(" ");
+
+function exportStages(e: any): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!e || typeof e !== "object") return out;
+  const total = num(e.totalMs);
+  if (total !== null) out.export = total;
+  for (const [key, label] of EXPORT_STEPS) { const v = num(e[key]); if (v !== null) out["export." + label] = v; }
+  return out;
+}
+
+/* The stages of one placed item, in pipeline order. */
+function perfStages(j: any, placeMs: number): Record<string, number> {
   const s = j.agentStatus || {};
+  const out: Record<string, number> = exportStages(j.exportSteps);
+  const send = num(j.sendMs);
+  if (send !== null) out.send = send;
+  const agent = num(s.elapsedMs);
+  const poll = j.doneAt && typeof s.time === "number" ? num(j.doneAt - s.time) : null;
+  // Launch overhead and slot waits: time the panel waited that neither send, agent nor poll explain.
+  if (agent !== null && j.doneAt && j.startedAt) out.wait = Math.max(0, j.doneAt - j.startedAt - agent - (send || 0) - (poll || 0));
+  if (agent !== null) out.agent = agent;
   const t = s.timings && typeof s.timings === "object" ? s.timings : null;
-  const parts: string[] = [];
-  const agentMs = Number(s.elapsedMs) || 0;
-  if (j.doneAt && j.startedAt && agentMs) parts.push("wait/slot " + Math.max(0, j.doneAt - j.startedAt - agentMs) + " ms");
-  if (t) for (const [key, label] of AGENT_STAGES) if (typeof t[key] === "number") parts.push(label + " " + t[key] + " ms");
-  if (agentMs) parts.push("agent total " + agentMs + " ms");
-  parts.push("place " + placeMs + " ms");
-  return "Item " + (j.index + 1) + " timings: " + parts.join(", ") + (s.warm ? " (warm)" : "") + (s.resultGoto ? " | result page " + s.resultGoto : "");
+  if (t) for (const [key, label] of AGENT_STAGES) { const v = num(t[key]); if (v !== null) out["agent." + label] = v; }
+  if (poll !== null) out.poll = poll;
+  out.place = Math.max(0, Math.round(placeMs));
+  return out;
+}
+
+function perfItemLine(j: any, stages: Record<string, number>, totalMs: number | null): string {
+  const s = j.agentStatus || {};
+  const mode = s.viaDaemon || s.warm ? "warm" : "oneshot";
+  return "PERF item=" + (j.index + 1) + " mode=" + mode + (totalMs !== null ? " total=" + totalMs : "") + " " + kv(stages) +
+    (s.resultGoto ? " resultpage=" + String(s.resultGoto).replace(/\s+/g, "") : "");
+}
+
+/* Averages per stage over the placed items, and the slowest stage (breakdowns beat their totals). */
+function perfSummary(all: Record<string, number>[]): { avg: Record<string, number>; slowest: string } {
+  const sum: Record<string, number> = {}, count: Record<string, number> = {};
+  for (const st of all) for (const k of Object.keys(st)) { sum[k] = (sum[k] || 0) + st[k]; count[k] = (count[k] || 0) + 1; }
+  const avg: Record<string, number> = {};
+  for (const k of Object.keys(sum)) avg[k] = Math.round(sum[k] / count[k]);
+  const has = (prefix: string) => Object.keys(avg).some((k) => k.indexOf(prefix + ".") === 0);
+  let slowest = "";
+  for (const k of Object.keys(avg)) {
+    if ((k === "export" && has("export")) || (k === "agent" && has("agent"))) continue;
+    if (!slowest || avg[k] > avg[slowest]) slowest = k;
+  }
+  return { avg, slowest: slowest ? slowest + ":" + avg[slowest] : "" };
 }
 
 export function useBatch() {
@@ -115,6 +160,10 @@ export function useBatch() {
     /* scheduleBatch() and batchMaybeFinish() can both reach the last item before React
        commits batch: null. The flag keeps one completion, one history row, one event. */
     b.finished = true;
+    const perf = perfSummary(b.perfStages || []);
+    actions.log("PERF batch-summary items=" + b.total + " ok=" + b.ok + " failed=" + b.failed + " skipped=" + b.skipped +
+      (b.cancelled ? " cancelled=1" : "") + " workers=" + (b.workers || 1) + (b.clickAt ? " wall=" + (Date.now() - b.clickAt) : "") +
+      (Object.keys(perf.avg).length ? " avg: " + kv(perf.avg) : "") + (perf.slowest ? " slowest=" + perf.slowest : ""));
     const success = !b.cancelled && b.ok === b.total && b.failed === 0 && b.skipped === 0;
     if (!success && !b.cancelled) recordBugReport(b.reportStage || "agent", b.reportCode || "failed", live.current.settings, Date.now() - (b.startedAt || Date.now()));
     const statusKey = b.cancelled ? "statusBatchCancelled" : success ? "statusBatchDone" : "statusBatchPartial";
@@ -261,6 +310,7 @@ export function useBatch() {
       if (!alive()) return;
       const code = xhr.status;
       if (code === 200 || code === 202) {
+        j.sendMs = Date.now() - (j.sendT0 || Date.now());
         actions.addHistory("batchSent", "#" + (j.index + 1), true, "warm Chrome");
         pollBatchJob(j, token);
         return;
@@ -292,6 +342,7 @@ export function useBatch() {
       launchAgentProcess(j, token);
     };
     try {
+      j.sendT0 = Date.now();
       xhr.send(JSON.stringify({
         png: j.pngPath, out: paths.out, profile: paths.profile, debug: paths.debug,
         work: paths.work, status: j.statusPath, timeout: JOB_TIMEOUT_MS,
@@ -320,8 +371,10 @@ export function useBatch() {
     const spArg = j.statusPath ? (", " + JSON.stringify(j.statusPath)) : "";
     enqueueLaunch((release: () => void) => {
       if (token !== live.current.runToken || !live.current.batch || live.current.batch.cancelled || j.done) { release(); return; }
+      j.sendT0 = Date.now();
       try { evalJsx(`VB.agentStart('run', ${JSON.stringify(j.pngPath)}${spArg})`, (started: any) => {
         release();
+        j.sendMs = Date.now() - j.sendT0;
         if (token !== live.current.runToken || !live.current.batch || live.current.batch.cancelled) return;
         if (String(started) !== "started") {
           const s = String(started || "");
@@ -422,7 +475,9 @@ export function useBatch() {
         if (token !== live.current.runToken || !live.current.batch || j.done) return;
         const r = parseResult(result);
         const totalMs = Date.now() - (j.startedAt || placeT0);
-        actions.log(timingLine(j, Date.now() - placeT0));
+        const stages = perfStages(j, Date.now() - placeT0);
+        (b.perfStages = b.perfStages || []).push(stages);
+        actions.log(perfItemLine(j, stages, b.clickAt ? Date.now() - b.clickAt : null));
         if (r.ok) {
           j.done = true; j.phase = "done"; b.ok++; b.doneCount++; freeSlot(b, j);
           actions.addHistory("batchPlaced", "#" + (j.index + 1), true, (r.embedded ? "" : "(linked) ") + actions.fmtElapsed(totalMs));
@@ -535,18 +590,22 @@ export function useBatch() {
         const it = items[i] || {};
         const union = it.union || null;
         const pngPath = pngPaths[i] || it.pngPath || "";
-        jobs.push({ index: i, phase: "pending", done: false, union: union, pngPath: pngPath, statusPath: "", stageLabel: "", startedAt: 0, exportMs: 0, agentStartedAt: 0, lastStatusAt: 0, busyRetries: 0, _startRetries: 0, docFullName: "", docName: "", jobId: "" });
+        jobs.push({ index: i, phase: "pending", done: false, union: union, pngPath: pngPath, statusPath: "", stageLabel: "", startedAt: 0, exportMs: 0, agentStartedAt: 0, lastStatusAt: 0, busyRetries: 0, _startRetries: 0, docFullName: "", docName: "", jobId: "", exportSteps: it.exportSteps || null });
       }
       const batch = {
         total: count, next: 0, ok: 0, failed: 0, skipped: 0, doneCount: 0, active: 0, cancelled: false, startedAt: Date.now(),
         docFullName: r.docFullName || "", docName: r.docName || "", jobId: r.jobId || String(Date.now()), jobs: jobs,
+        clickAt: exportT0, workers: 1, perfStages: [] as Record<string, number>[],
       };
       actions.setState({ waiting: true, runStartedAt: Date.now(), batch });
       daemonTriesRef.current = {};
       restartingRef.current = false;
       staleFailedRef.current = false;
       const workers = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
-      actions.log("Batch start: " + count + " item(s), workers=" + workers + ", export " + exportMs + " ms (" + Math.round(exportMs / count) + " ms per item)");
+      batch.workers = live.current.settings.warmDaemon ? workers : 1; // one-shot runs go one at a time
+      const exportAvg = perfSummary(jobs.map((jb) => exportStages(jb.exportSteps))).avg;
+      actions.log("PERF batch-start items=" + count + " workers=" + batch.workers + " export=" + exportMs + " perItem=" + Math.round(exportMs / count) +
+        (Object.keys(exportAvg).length ? " avg: " + kv(exportAvg) : ""));
       function beginParallelBatch() {
         if (token !== live.current.runToken) return;
         updateBatchStatus(undefined, batch);

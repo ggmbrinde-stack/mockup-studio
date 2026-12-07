@@ -381,17 +381,20 @@ VB.exportPng = function (doc, file, fit) {
   opts.artBoardClipping = true;
   var scale = 100;
   function activeName() { try { return String(app.activeDocument.name); } catch (e) { return "?"; } }
+  fit.writes = 0; // exportFile calls, for the PERF log: 1 normally, more after a retry or a size reduction
   function write() {
     scale = Math.min(VB.PNG_MAX_SCALE, fit.scale);
     opts.horizontalScale = scale;
     opts.verticalScale = scale;
     try { if (file.exists) file.remove(); } catch (rmE) { }
     try { app.activeDocument = doc; } catch (actE) { VB.log("exportPng activate error: " + actE); }
+    fit.writes++;
     doc.exportFile(file, ExportType.PNG24, opts);
     if (file.exists && file.length >= 10) return;
     VB.log("exportPng: no PNG written (active=" + activeName() + "), retrying once");
     try { app.activeDocument = doc; } catch (actE2) { }
     if ($.sleep) $.sleep(150);
+    fit.writes++;
     doc.exportFile(file, ExportType.PNG24, opts);
   }
   write();

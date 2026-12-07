@@ -35,6 +35,12 @@ old timing, exclusive profile).
     results, pipeline `VB.*` calls, `VB_BATCH` tags, placement rules, events/globals, `runJob`; the
     status schema after steps 2-3. **Needs the user's OK.**
 
+### Speed plan (discussion 2026-12-05)
+
+`docs/PERFORMANCE_PLAN.md`: one-image timeline, export redesign options (linked-image shortcut, direct
+capture, reused temp document, overlap), the paused vectorizer.ai study, Warm Chrome items and the
+proposed Performance tool. Focus now: the export block, measured first.
+
 ## 1. Reliability (next, before new features)
 
 - **Speed and bugs** (analysis 2026-12-04, `speed-and-bugs-analysis-2026-12-04.md` in the session notes;

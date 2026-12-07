@@ -23,12 +23,16 @@ VB.prepareBatch = function (pngLongSide) {
     try { docName = String(doc.name); } catch (e1) { docName = ""; }
 
     var jobId = String((new Date()).getTime());
+    /* Optional per-item step timings (items[i].exportSteps, ms) for the panel's PERF log. */
+    var lapT = 0;
+    var lap = function (st, key) { var n = (new Date()).getTime(); st[key] = n - lapT; lapT = n; };
     var items = [];
     var refs = [];
     var meta = [];
     var seen = {};
     for (var i = 0; i < sel.length; i++) {
       var it = sel[i];
+      var tagT0 = (new Date()).getTime();
       try {
         if (!it) continue;
         var valid = true;
@@ -70,7 +74,8 @@ VB.prepareBatch = function (pngLongSide) {
         }
         refs.push(it);
         meta.push({ marker: marker, noteHad: originalNote });
-        items.push({ index: refs.length - 1, typename: it.typename, width: box.width, height: box.height, union: box, id: marker });
+        items.push({ index: refs.length - 1, typename: it.typename, width: box.width, height: box.height, union: box, id: marker,
+          exportSteps: { tagMs: (new Date()).getTime() - tagT0 } });
       } catch (e) { VB.log("prepareBatch skip item " + i + ": " + e); }
     }
     if (refs.length === 0) {
@@ -95,10 +100,19 @@ VB.prepareBatch = function (pngLongSide) {
     VB._batchItems = refs;
     VB._currentOriginalItem = null;
 
-    /* Export all PNGs in one pass so the panel can dispatch daemon jobs in parallel. */
+    /* Export all PNGs in one pass so the panel can dispatch daemon jobs in parallel.
+       One hidden temp document serves the whole batch: created for the first item, emptied after
+       each export, and closed once in the outer finally below, on every return path. A temp
+       document that is not empty before an item is replaced by a fresh one. The temp document
+       stays active for the whole loop (a document switch costs ~0.5 s in Illustrator); the
+       user's document is reactivated once, after the close. Nothing per item needs it active:
+       bounds are read from the items, and the tags were written in the pass above. */
     var pngPaths = [];
     var originalDoc = null;
     try { originalDoc = app.activeDocument; } catch (odE) { originalDoc = null; }
+    var tempDoc = null;
+    var lastSt = null;
+    try {
     for (var ei = 0; ei < refs.length; ei++) {
       var src = refs[ei];
       var union = null;
@@ -107,6 +121,10 @@ VB.prepareBatch = function (pngLongSide) {
         VB.log("prepareBatch export skip (no bounds): " + ei);
         return VB.toJSON({ ok: false, error: "exportFailed", failedIndex: ei });
       }
+      var st = items[ei].exportSteps;
+      lastSt = st;
+      var stepT0 = (new Date()).getTime();
+      lapT = stepT0;
       var size = pngLongSide;
       if (size !== 0) { if (size < 100) size = 1700; if (size > 5000) size = 5000; }
       VB.ensureBridgeFolder();
@@ -115,19 +133,31 @@ VB.prepareBatch = function (pngLongSide) {
       var pngFile = new File(bf.fsName + "/vectorizer_export_batch_" + String(jobId) + "_" + ei + ".png");
       if (pngFile.exists) pngFile.remove();
 
-      var tempDoc = null;
-      var ddoc = app.activeDocument;
       var dupOk = false;
+      var dupItem = null;
+      lap(st, "prepMs");
       try {
-        tempDoc = app.documents.add();
+        if (tempDoc) {
+          var clean = false;
+          try { clean = tempDoc.pageItems.length === 0; } catch (cleanE) { clean = false; }
+          if (!clean) {
+            VB.log("prepareBatch: temp document not empty before item " + ei + "; using a fresh one");
+            try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce0) { }
+            tempDoc = null;
+            lap(st, "closeMs");
+          }
+        }
+        if (!tempDoc) { tempDoc = app.documents.add(); lap(st, "addMs"); }
         if (!tempDoc) throw new Error("duplicateFailed");
-        try { src.duplicate(tempDoc, ElementPlacement.PLACEATBEGINNING); dupOk = true; } catch (dupErr1) {
-          try { src.duplicate(tempDoc); dupOk = true; } catch (dupErr2) {
+        try { dupItem = src.duplicate(tempDoc, ElementPlacement.PLACEATBEGINNING); dupOk = true; } catch (dupErr1) {
+          try { dupItem = src.duplicate(tempDoc); dupOk = true; } catch (dupErr2) {
             VB.log("prepareBatch duplicate error " + ei + " (" + src.typename + "): " + dupErr1 + " / " + dupErr2);
           }
         }
         if (!dupOk || tempDoc.pageItems.length === 0) throw new Error("duplicateFailed");
+        lap(st, "duplicateMs");
         try { app.activeDocument = tempDoc; } catch (actErr) { }
+        lap(st, "activateMs");
 
         var tempBounds = [];
         for (var k = 0; k < tempDoc.pageItems.length; k++) {
@@ -136,27 +166,40 @@ VB.prepareBatch = function (pngLongSide) {
         var tempUnion = VB.unionBounds(tempBounds);
         if (!tempUnion || !(tempUnion.width > 0.01) || !(tempUnion.height > 0.01)) tempUnion = union;
         if (!VB.fitArtboard(tempDoc, tempUnion)) throw new Error("artboardFailed");
+        lap(st, "fitMs");
 
         var fit = VB.exportResolution(size, tempUnion.width, tempUnion.height);
         var pngErr = VB.exportPng(tempDoc, pngFile, fit);
         if (pngErr) throw new Error("exportFailed: " + pngErr);
+        lap(st, "exportMs"); // exportFile, including a focus retry or a size reduction
+        if (fit.writes) st.writes = fit.writes;
         VB.log("prepareBatch item " + ei + " resolution=" + fit.resolution + " px=" + fit.pixels);
         pngPaths.push(pngFile.fsName);
         items[ei].pngPath = pngFile.fsName;
+        // Empty the temp document for the next item (checked again before its duplicate).
+        try { if (dupItem) dupItem.remove(); } catch (rmE) { }
+        lap(st, "clearMs");
       } catch (expE) {
         VB.log("prepareBatch export error item " + ei + ": " + expE);
-        if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce) { } }
-        try { if (ddoc) app.activeDocument = ddoc; } catch (ae) { }
         // Keep the codes the panel can explain instead of folding them into exportFailed.
         var expCode = String(expE && expE.message || "");
         if (expCode !== "duplicateFailed" && expCode !== "artboardFailed") expCode = "exportFailed";
         return VB.toJSON({ ok: false, error: expCode, failedIndex: ei });
       } finally {
-        if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce2) { } }
-        try { if (ddoc) app.activeDocument = ddoc; } catch (ae2) { }
+        st.totalMs = (new Date()).getTime() - stepT0;
       }
     }
-    try { if (originalDoc) app.activeDocument = originalDoc; } catch (odE2) { }
+    } finally {
+      var endT0 = (new Date()).getTime();
+      if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce2) { } }
+      var closedT = (new Date()).getTime();
+      try { if (originalDoc) app.activeDocument = originalDoc; } catch (odE2) { }
+      if (lastSt) {
+        if (tempDoc) lastSt.closeMs = closedT - endT0;
+        lastSt.reactivateMs = (new Date()).getTime() - closedT;
+        lastSt.totalMs = (lastSt.totalMs || 0) + ((new Date()).getTime() - endT0);
+      }
+    }
 
     VB.log("prepareBatch: " + refs.length + " item(s), job=" + jobId + ", pngs=" + pngPaths.length);
     return VB.toJSON({ ok: true, count: refs.length, docFullName: docFullName, docName: docName, jobId: jobId, items: items, pngPaths: pngPaths });
