@@ -183,17 +183,17 @@ async function pollPage(page, probe, timeoutMs, everyMs, onTick) {
   }
 }
 
-// Done vectorizing: no progress overlay, and the result's download link points at /images/<id>.
+/* Done vectorizing (REA, observed in the site's code): the result start moves the page to
+   /images/<token>/edit and gives the download link href /images/<token>. The progress dialog
+   closes later (after the preview), so it is deliberately not part of the signal. */
 const RESULT_PROBE = () => {
-  const shown = el => !!el && el.offsetParent !== null;
-  if (shown(document.getElementById('App-Progress-Dialog')) || shown(document.getElementById('App-ProgressLightbox'))) return { ready: false };
-  const a = document.querySelector('.App-downloadLink');
-  return { ready: !!a && /^\/images\/[^/#]+/.test((a.getAttribute('href') || '').split('#')[0]) };
+  const href = ((document.querySelector('.App-downloadLink') || { getAttribute: () => '' }).getAttribute('href') || '').split('#')[0];
+  return { ready: /^\/images\/[^/]+\/edit$/.test(location.pathname) && /^\/images\/[^/?#]+(\?|$)/.test(href) };
 };
-// Fallback after the main wait: any enabled download link.
+// Fallback after the main wait: an enabled download link with a real result href (idle it is '#').
 const LINK_ENABLED_PROBE = () => {
   const a = document.querySelector('.App-downloadLink');
-  return { ready: !!a && a.getAttribute('aria-disabled') !== 'true' };
+  return { ready: !!a && a.getAttribute('aria-disabled') !== 'true' && /^\/images\/[^/?#]+(\?|$)/.test((a.getAttribute('href') || '').split('#')[0]) };
 };
 // What a slow page looks like, for agent-debug. Paths only: no query strings or tokens.
 const SLOW_STATE_PROBE = () => {
@@ -213,40 +213,31 @@ const SLOW_STATE_PROBE = () => {
   };
 };
 
-/* The site's own "Processamento" progress (0..1), read from its visible processing modal, or
-   null when it cannot be read. The site's modal has no known ids yet (our #App-Progress-* ids are
-   stale), so: find the visible label, then in its row the widest text-free box (the track) and
-   the widest box inside it (the fill), measured with getBoundingClientRect so a CSS transform
-   counts. A track without child elements is unreadable (null): never guess a value. */
+/* The site's own progress bars (REA markup: `div.progress > div.progress-bar#App-Progress-*-Bar`, no
+   aria): path plus upload and process fraction 0..1, or null for a bar that cannot be read (never
+   guessed). The inline "width: N%" comes first: it is set even while the dialog is hidden. */
 const PROGRESS_PROBE = () => {
-  const label = /^(processamento|processing|procesamiento|traitement|verarbeitung|elaborazione)$/i;
-  let lab = null;
-  for (const el of document.querySelectorAll('div,span,label,p,td,th,dt,li')) {
-    if (el.children.length === 0 && el.offsetParent !== null && label.test((el.textContent || '').trim())) { lab = el; break; }
-  }
-  if (!lab) return null;
-  for (let row = lab.parentElement, depth = 0; row && depth < 3; row = row.parentElement, depth++) {
-    const bar = row.querySelector('progress,[role="progressbar"]');
-    if (bar) {
-      const max = Number(bar.getAttribute('max') || bar.getAttribute('aria-valuemax') || 100);
-      const now = Number(bar.tagName === 'PROGRESS' ? bar.value : bar.getAttribute('aria-valuenow'));
-      if (isFinite(now) && max > 0) return { value: Math.max(0, Math.min(1, now / max)), how: 'aria' };
-    }
-    let track = null, trackW = 0;
-    for (const el of row.querySelectorAll('*')) {
-      if (el.contains(lab) || (el.textContent || '').trim()) continue;
-      const w = el.getBoundingClientRect().width;
-      if (w > trackW) { track = el; trackW = w; }
-    }
-    if (track && trackW > 20) {
-      if (!track.children.length) return null;
-      let fill = 0;
-      for (const el of track.querySelectorAll('*')) fill = Math.max(fill, el.getBoundingClientRect().width);
-      return { value: Math.max(0, Math.min(1, fill / trackW)), how: 'width' };
-    }
-  }
-  return null;
+  const frac = id => {
+    const bar = document.getElementById(id);
+    if (!bar) return null;
+    const pct = /^\s*([\d.]+)%\s*$/.exec((bar.style && bar.style.width) || '');
+    if (pct) return Math.max(0, Math.min(1, Number(pct[1]) / 100));
+    const track = bar.parentElement ? bar.parentElement.getBoundingClientRect().width : 0;
+    return track > 0 ? Math.max(0, Math.min(1, bar.getBoundingClientRect().width / track)) : null;
+  };
+  return { path: location.pathname, upload: frac('App-Progress-Upload-Bar'), process: frac('App-Progress-Process-Bar') };
 };
+/* Stalled = the upload is in (upload bar full) but processing never left its floor (the site shows
+   "Processamento 1%"), on /images/processing. The site itself never times this out. */
+const PROCESS_FLOOR = 0.05;
+function stalledRead(r) {
+  return !!r && r.path === '/images/processing' && r.upload !== null && r.upload >= 0.99 && r.process !== null && r.process <= PROCESS_FLOOR;
+}
+// How long the stall above must hold before the item fails. Healthy jobs took 8-45 s on 2026-12-07
+// (two parallel jobs at 42-45 s), so keep a wide margin.
+const SITE_STALL_MS = 90000;
+// A parked daemon page (on the home page with the upload form) is reused only when younger than this.
+const PARK_MAX_MS = 10 * 60 * 1000;
 
 /* The visible modal's structure for agent-debug: tags, the class, id, role, aria, style and max attributes
    and short labels only (no links, sources, long text or input values), capped at 30 KB. */
@@ -367,8 +358,16 @@ async function runJob(opts) {
     lap('launchMs');
 
     report({ state: 'loading' });
-    await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForSelector('#FileInput-Field', { timeout: 30000 });
+    // A Warm Chrome page parked on the home page skips the load; anything doubtful loads as before.
+    let parked = false;
+    if (opts.reuse && opts.parkedAt > 0 && Date.now() - opts.parkedAt < PARK_MAX_MS && isSiteHost(page.url())) {
+      try { parked = await page.evaluate(() => location.pathname === '/' && !!document.querySelector('#FileInput-Field')); } catch (e) { parked = false; }
+    }
+    if (parked) timings.parked = true;
+    else {
+      await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForSelector('#FileInput-Field', { timeout: 30000 });
+    }
     lap('loadMs');
 
     report({ state: 'uploading' });
@@ -395,17 +394,18 @@ async function runJob(opts) {
     }
 
     report({ state: 'vectorizing' });
-    // Start watching only once the site has taken the upload: it moves the page to
-    // /images/<id>/edit. Capped at 3 s; without that signal the polling below is still safe.
+    // Wait (at most 3 s) until the page leaves the home page; the polling below is safe without it.
+    // /images/processing only means the page moved: the site has accepted the upload once it
+    // reaches /images/<id>/edit, so only that counts as uploadAck.
     const ackT0 = Date.now();
-    while (!/^\/images\//.test(pathOf(page.url())) && Date.now() - ackT0 < 3000) {
+    while (pathOf(page.url()) === '/' && Date.now() - ackT0 < 3000) {
       if (isClosed(page)) break;
       await sleep(100);
     }
-    timings.uploadAck = /^\/images\//.test(pathOf(page.url()));
+    timings.uploadAck = /^\/images\/[^/]+\/edit$/.test(pathOf(page.url()));
     const vecT0 = Date.now();
-    const slowMs = opts.slowDiagMs || 45000; // normal runs take ~7 s; leaves room before the stall limit
-    const stallMs = opts.stallMs || 60000;
+    const slowMs = opts.slowDiagMs || 45000; // normal runs take ~7 s
+    const stallMs = opts.stallMs || SITE_STALL_MS;
     let slowSaved = false;
     const snapshot = async () => {
       if (slowSaved) return;
@@ -413,17 +413,17 @@ async function runJob(opts) {
       // Diagnostics must never hold up the job: at most 3 s.
       await Promise.race([saveSlowState(page, debugDir, runStamp, Date.now() - vecT0).catch(() => {}), sleep(3000)]);
     };
-    // The site's own progress: if it has not moved for stallMs, it is not processing this image.
-    let progress = null, progressSince = vecT0, progressAt = 0;
+    // The site's own progress: upload in, processing at its floor for stallMs = not processing this image.
+    let stallSince = 0, progressAt = 0;
     const onTick = async () => {
       const now = Date.now();
-      if (now - progressAt >= 2000) {
+      if (now - progressAt >= 1000) {
         progressAt = now;
         let read = null;
         try { read = await page.evaluate(PROGRESS_PROBE); } catch (e) { read = null; }
-        const value = read && typeof read.value === 'number' ? read.value : null;
-        if (value === null || progress === null || Math.abs(value - progress) >= 0.005) { progress = value; progressSince = now; }
-        else if (now - progressSince >= stallMs) { await snapshot(); throw new SiteStalled(Math.round(value * 100)); }
+        if (!stalledRead(read)) stallSince = 0;
+        else if (!stallSince) stallSince = now;
+        else if (now - stallSince >= stallMs) { await snapshot(); throw new SiteStalled(Math.round(read.process * 100)); }
       }
       if (now - vecT0 >= slowMs) await snapshot();
     };
@@ -443,6 +443,8 @@ async function runJob(opts) {
       report(err); return err;
     }
     lap('vectorizeMs');
+    // The site took the upload once the page reached its result (/images/<id>/edit).
+    if (!timings.uploadAck) timings.uploadAck = /^\/images\/[^/]+\/edit$/.test(pathOf(page.url()));
 
     try {
       const siteError = await page.evaluate(() => {
@@ -619,13 +621,10 @@ async function runJob(opts) {
     try { if (page && onResponse) page.removeListener('response', onResponse); } catch (e) {}
     try { if (page && onDialog) page.removeListener('dialog', onDialog); } catch (e) {}
     try { if (client && onRequestPaused) client.removeListener('Fetch.requestPaused', onRequestPaused); } catch (e) {}
-    // In daemon/reuse mode, keep page+browser alive; reset to a light state.
-    if (opts.reuse && page) {
-      try { await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 5000 }); } catch (e) {}
-    }
+    // In daemon/reuse mode page and browser stay alive: the daemon's releasePage parks the page.
     if (ownBrowser && browser) { try { await browser.close(); } catch (e) {} }
   }
 }
 
-module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN, pngPixels, PROGRESS_PROBE, MODAL_HTML_PROBE };
+module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN, pngPixels, PROGRESS_PROBE, MODAL_HTML_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, stalledRead, SITE_STALL_MS, PARK_MAX_MS };
 

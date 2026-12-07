@@ -154,6 +154,17 @@ export function useBatch() {
     actions.setDetail(b.docName || "");
   }, [live.current.batch, actions, batchLabel, batchProgressStage]);
 
+  /* prepareBatch leaves its hidden temp document open; it is closed here once, off the critical
+     path (after the first upload, or at finish/cancel; the next prepareBatch closes a leftover). */
+  const closeTempDoc = useCallback((b: any) => {
+    b.tempDocOpen = false;
+    try { evalJsx("VB.closeBatchTempDoc ? VB.closeBatchTempDoc() : ''", (txt: string) => {
+      const r = parseResult(txt);
+      if (r && r.closed) actions.log("PERF batch-tempclose ms=" + (r.closeMs || 0));
+      else if (r && r.ok === false) actions.log("Temp document not closed: " + (r.error || ""));
+    }); } catch { }
+  }, [evalJsx, parseResult, actions]);
+
   const finishBatch = useCallback((detail?: string) => {
     const b = live.current.batch;
     if (!b || b.finished) return;
@@ -172,10 +183,11 @@ export function useBatch() {
     actions.setDetail(detail || ("ok " + b.ok + "/" + b.total + (b.failed ? (", failed " + b.failed) : "") + (b.skipped ? (", skipped " + b.skipped) : "")));
     actions.addHistory(success ? "batchPlaced" : "batchFailed", b.docName || "", success, msg);
     actions.events.emit("batch:finished", { cancelled: !!b.cancelled, ok: b.ok, failed: b.failed, skipped: b.skipped, total: b.total, docName: b.docName || "" });
+    if (b.tempDocOpen) closeTempDoc(b);
     try { evalJsx("VB.restoreBatchNotes()", () => { }); } catch { }
     actions.setState({ batch: null, busy: false, waiting: false, runStartedAt: 0, exportMs: 0 });
     actions.updateButtons();
-  }, [live, actions, batchLabel, evalJsx]);
+  }, [live, actions, batchLabel, evalJsx, closeTempDoc]);
 
   /* scheduleBatch must be defined before batchFailJob/batchSkipJob/vectorize which
      reference it. It reads live.current for settings and batch, and calls
@@ -193,8 +205,10 @@ export function useBatch() {
       const j = b.jobs[b.next++]; if (!j) continue;
       startBatchJob(j, token, b);
     }
+    // The first upload is on its way (host calls run in order): close the temp document now.
+    if (b.tempDocOpen) closeTempDoc(b);
     if ((b.active || 0) <= 0 && (b.doneCount || 0) >= b.total) finishBatch();
-  }, [live, actions, startBatchJob, finishBatch, updateBatchStatus]);
+  }, [live, actions, startBatchJob, finishBatch, updateBatchStatus, closeTempDoc]);
 
   const batchMaybeFinish = useCallback(() => {
     const b = live.current.batch;
@@ -569,7 +583,8 @@ export function useBatch() {
     const sizeFinite = isFinite(size) ? size : 1700;
     const exportT0 = Date.now();
     evalJsx(`VB.prepareBatch(${sizeFinite})`, (result: string) => {
-      if (token !== live.current.runToken) return;
+      // Stopped during the export: no batch to finish, but its temp document may be open.
+      if (token !== live.current.runToken) return closeTempDoc({});
       const r = parseResult(result);
       const exportMs = Date.now() - exportT0;
       if (!r.ok) {
@@ -595,7 +610,7 @@ export function useBatch() {
       const batch = {
         total: count, next: 0, ok: 0, failed: 0, skipped: 0, doneCount: 0, active: 0, cancelled: false, startedAt: Date.now(),
         docFullName: r.docFullName || "", docName: r.docName || "", jobId: r.jobId || String(Date.now()), jobs: jobs,
-        clickAt: exportT0, workers: 1, perfStages: [] as Record<string, number>[],
+        clickAt: exportT0, workers: 1, tempDocOpen: true, perfStages: [] as Record<string, number>[],
       };
       actions.setState({ waiting: true, runStartedAt: Date.now(), batch });
       daemonTriesRef.current = {};
@@ -624,7 +639,7 @@ export function useBatch() {
         beginParallelBatch();
       }
     });
-  }, [live, actions, evalJsx, parseResult, friendlyError, updateBatchStatus, ensureAgentPaths, waitForWarmDaemon, hostOk]);
+  }, [live, actions, evalJsx, parseResult, friendlyError, updateBatchStatus, ensureAgentPaths, waitForWarmDaemon, hostOk, closeTempDoc]);
 
   function startBatchJob(j: any, token: number, batchOverride?: any) {
     const b = live.current.batch || batchOverride;

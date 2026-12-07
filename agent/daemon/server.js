@@ -165,13 +165,29 @@ async function main() {
     return newWorkerPage();
   }
 
+  /* Parks a finished page on the home page with the upload form, so the next job can skip its load
+     (REA: an idle home page opens no worker socket and sends nothing). The page goes back to the
+     pool at once with the parking still running; the next job awaits page._vbPark first, and
+     runJob checks the page itself before trusting page._vbParkedAt. */
+  function parkPage(page) {
+    page._vbParkedAt = 0;
+    page._vbPark = (async () => {
+      try {
+        await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await page.waitForSelector('#FileInput-Field', { timeout: 15000 });
+        page._vbParkedAt = Date.now();
+      } catch (e) {
+        try { if (!page.isClosed()) await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 5000 }); } catch (e2) {}
+      }
+    })();
+  }
+
   async function releasePage(page) {
     if (!page) return;
     try { if (page.isClosed()) return; } catch (e) { return; }
     try { await resetPageForReuse(page); } catch (e) {}
-    try { await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 5000 }); } catch (e) {}
     try {
-      if (!page.isClosed() && freePages.length < maxWorkers) freePages.push(page);
+      if (!page.isClosed() && freePages.length < maxWorkers) { parkPage(page); freePages.push(page); }
       else if (!page.isClosed()) await page.close();
     } catch (e) { try { if (!page.isClosed()) freePages.push(page); } catch (e2) {} }
   }
@@ -204,6 +220,7 @@ async function main() {
           // Required here, not at the top: a missing or broken file must not stop /run.
           const { checkSignIn } = require('../signin-check');
           page = await acquirePage();
+          if (page._vbPark) { try { await page._vbPark; } catch (e) {} }
           return send(res, 200, await checkSignIn(page));
         } catch (e) {
           return send(res, 200, { state: 'unknown', reason: e && e.message ? e.message : String(e) });
@@ -241,7 +258,8 @@ async function main() {
           let page = null;
           try {
             page = await acquirePage();
-            await runJob(Object.assign({}, job, { statusPath, browser, page, reuse: true, viaDaemon: true, _ensurePage: async () => page, _resetPageForReuse: resetPageForReuse }));
+            if (page._vbPark) { try { await page._vbPark; } catch (e) {} }
+            await runJob(Object.assign({}, job, { statusPath, browser, page, reuse: true, viaDaemon: true, parkedAt: page._vbParkedAt || 0, _ensurePage: async () => page, _resetPageForReuse: resetPageForReuse }));
           } catch (e) {
             const msg = e && e.message ? e.message : String(e);
             try { writeJobStatus(statusPath, { state: 'error', message: msg, time: Date.now(), pid: process.pid, viaDaemon: true }); } catch (e2) {}

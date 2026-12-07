@@ -1,7 +1,27 @@
 /* Vectorizer Bridge — batch prepare/export (per-item). Split from export.jsx for modularity. */
 var VB = $.global.VB;
 
+/* Closes the hidden temp document a finished prepareBatch left open. Only that document, never
+   the user's; and not when something was drawn in it since (then it is left open, unsaved). */
+VB.closeBatchTempDoc = function () {
+  var doc = VB._batchTempDoc;
+  VB._batchTempDoc = null;
+  if (!doc) return VB.toJSON({ ok: true, closed: false });
+  var t0 = (new Date()).getTime();
+  try {
+    var empty = false;
+    try { empty = doc.pageItems.length === 0; } catch (eE) { return VB.toJSON({ ok: true, closed: false, gone: true }); }
+    if (!empty) { VB.log("closeBatchTempDoc: temp document is not empty; left open"); return VB.toJSON({ ok: false, error: "tempDocNotEmpty" }); }
+    doc.close(SaveOptions.DONOTSAVECHANGES);
+  } catch (e) {
+    VB.log("closeBatchTempDoc error: " + e);
+    return VB.toJSON({ ok: false, error: String(e) });
+  }
+  return VB.toJSON({ ok: true, closed: true, closeMs: (new Date()).getTime() - t0 });
+};
+
 VB.prepareBatch = function (pngLongSide) {
+  try { VB.closeBatchTempDoc(); } catch (ctE) { }
   try {
     pngLongSide = parseInt(pngLongSide, 10);
     if (!isFinite(pngLongSide)) pngLongSide = 1700;
@@ -112,6 +132,7 @@ VB.prepareBatch = function (pngLongSide) {
     try { originalDoc = app.activeDocument; } catch (odE) { originalDoc = null; }
     var tempDoc = null;
     var lastSt = null;
+    var exportedAll = false;
     try {
     for (var ei = 0; ei < refs.length; ei++) {
       var src = refs[ei];
@@ -189,15 +210,31 @@ VB.prepareBatch = function (pngLongSide) {
         st.totalMs = (new Date()).getTime() - stepT0;
       }
     }
+    exportedAll = true;
     } finally {
       var endT0 = (new Date()).getTime();
-      if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce2) { } }
-      var closedT = (new Date()).getTime();
-      try { if (originalDoc) app.activeDocument = originalDoc; } catch (odE2) { }
-      if (lastSt) {
-        if (tempDoc) lastSt.closeMs = closedT - endT0;
-        lastSt.reactivateMs = (new Date()).getTime() - closedT;
-        lastSt.totalMs = (lastSt.totalMs || 0) + ((new Date()).getTime() - endT0);
+      /* After a full export the temp document is closed later, off the critical path: the panel
+         calls VB.closeBatchTempDoc() once the first upload has started (and on finish, cancel and the
+         next prepareBatch). The user's document is reactivated first, as before. A failed export,
+         or a temp document that is not empty, is closed here, as before. */
+      var keepTemp = false;
+      try { keepTemp = !!tempDoc && exportedAll && tempDoc.pageItems.length === 0; } catch (ktE) { keepTemp = false; }
+      if (keepTemp) {
+        try { if (originalDoc) app.activeDocument = originalDoc; } catch (odE3) { }
+        VB._batchTempDoc = tempDoc;
+        if (lastSt) {
+          lastSt.reactivateMs = (new Date()).getTime() - endT0;
+          lastSt.totalMs = (lastSt.totalMs || 0) + lastSt.reactivateMs;
+        }
+      } else {
+        if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce2) { } }
+        var closedT = (new Date()).getTime();
+        try { if (originalDoc) app.activeDocument = originalDoc; } catch (odE2) { }
+        if (lastSt) {
+          if (tempDoc) lastSt.closeMs = closedT - endT0;
+          lastSt.reactivateMs = (new Date()).getTime() - closedT;
+          lastSt.totalMs = (lastSt.totalMs || 0) + ((new Date()).getTime() - endT0);
+        }
       }
     }
 

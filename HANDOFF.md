@@ -5,34 +5,36 @@ Checkpoint **2026-12-07** (fresh Command Center). Older checkpoints live in Git 
 
 ## Current state (checked 2026-12-07)
 
-- Branch `experimental`, HEAD `095622a`, nothing unpushed. `main` = tag `3.0.8` = latest GitHub
-  release (reported 2026-12-04). Version 3.0.8. Panel bundle in the tree: `dist/assets/index-Br-Eam5R.js`.
-- Uncommitted: only `tmp/` (an unreviewed side CMD: never commit or ship it). The team system is
-  committed in `2a6dee8`, not pushed.
-- `coordination/` is ignored by Git; `complex-coding.md` was untracked on 2026-12-07 (user's yes) and
-  lives only on this PC now. Its old version stays in Git history (`095622a`).
-- **Installed CEP copy is mixed** (checked with `cmp`/`diff --strip-trailing-cr`): `host/batch.jsx`,
-  `host/core.jsx` match the tree; `host/agent.jsx` and `agent/run.js` match `800ab30` (line endings
-  differ); `agent/vectorizer/job.js` differs from the tree (reported: it is the reviewed hang-fix
-  version); installed bundle is `index-CH96TYT0.js`. A full sync waits on review of the Stop fix and
-  stall detection.
+- Branch `experimental`: team system (`2a6dee8`) and quick wins committed on top of `92deef4`, not
+  pushed. `main` = tag `3.0.8` (reported 2026-12-04). Version 3.0.8. Panel bundle: `dist/assets/index-zPKPXd5h.js`.
+- Uncommitted: only `tmp/` (an unreviewed side CMD: never commit or ship it).
+- **Installed CEP copy matches the tree** (Installer: 42 runtime files, 0 hash mismatches; `job.js`
+  re-synced after the 90 s change, `cmp` 0). The unused old bundle `index-CH96TYT0.js` is still in the
+  installed folder; delete only with the user's OK.
+- `coordination/` is ignored by Git; `complex-coding.md` was untracked 2026-12-07 (user's yes).
 - `.installer-test-XtoTOg/` in the repo root: installer-test leftover, gitignored; delete only with OK.
-- Old sessions are archived (2026-12-07). Fresh, idle, no task yet: Coding, Complex Coding (started by
-  the Command Center), Installer, Reviewer, Release (started by AI Setup). REA role added 2026-12-07
-  (user: "yes pls"); evidence folder `C:\Users\User\Videos\GGM\evidence\rea-mockup-studio\`.
+- Sessions (2026-12-07), all idle: Coding, Complex Coding, REA (started by the Command Center), Installer,
+  Reviewer, Release (started by AI Setup). REA evidence: `C:\Users\User\Videos\GGM\evidence\rea-mockup-studio\`.
 
 ## Recent work
 
 | Change | Files | Status |
 |---|---|---|
-| Team system (areas, map, renewal rule, role handoff, no subagents, Tickets, Documentation and REA roles) | `AGENTS.md`, `SKILLS.md`, `.gitignore`, `.claude/team.json`, `.claude/agents/{coder,installer,reviewer,release,tickets,docs,rea}.md`, `.claude/skills/handoff/SKILL.md`, `HANDOFF.md` | Committed 2026-12-07 (user's yes), not pushed |
+| Team system | `AGENTS.md`, `SKILLS.md`, `.claude/**`, `.gitignore` | Committed `2a6dee8` |
+| Vectorize quick wins 1-4 of `docs/VECTORIZE_SPEED_IDEAS.md`: stall exit on the real progress bars (90 s), stricter done signal, parked Warm Chrome page, temp doc closed off the critical path | `agent/vectorizer/job.js`, `agent/daemon/server.js`, `host/batch.jsx`, `hooks/use-batch.ts`, `hooks/use-vectorizer.ts`, tests, `dist/` | Reviewed (no blockers), installed, user-tested, committed |
+| Scoped Stop (`095622a`) | `host/agent.jsx`, `agent/run.js`, `use-vectorizer.ts` | Reviewed 2026-12-07 (no blockers; 2 rare should-fix), installed |
 
-Committed in `095622a` but **not reviewed, not installed:** scoped Stop (`host/agent.jsx`,
-`agent/run.js`, `job.js`, `use-vectorizer.ts`, `test-daemon-cancel.cjs`) and stall detection
-(`PROGRESS_PROBE`, 60 s stall error; the probe likely never matches the real DOM). Detail:
-`coordination/handoffs/complex-coding.md`.
+Analysis and reviews (outside Git), notes folder
+`%APPDATA%\Claude\side-session-notes\local_1215c3e4-aa59-4e05-850b-fc3ec88a6227\`: `vectorize-flow-*.md`,
+`vectorize-speed-ideas-*.md`, `quick-wins-review.md`, `stop-fix-review.md`.
 
 ## Verified
+
+- 2026-12-07 user test in Illustrator (log pasted in chat): 3 runs, 9/9 placed, no stall. Our own time
+  per item ~8.5 s → 5.3 s (1 item) and 3.4 s (in a batch); parked page load 2-4 ms; size check 0-1 ms;
+  Stop during export closed the temp doc. Site time 8-45 s per item, so the stall limit went to 90 s.
+- 2026-12-07 quick wins, re-run by the Command Center: build, verify, `verify-all`, `verify-host`,
+  `test-vectorization`, `test-daemon-cancel`, `test-sign-in-launcher`, `node --check`: all 0.
 
 - 2026-12-07 (this session): `node -e "JSON.parse(...team.json)"` 0; `AGENTS.md` 199 lines; every
   role in `team.json` has an `AGENTS.md` row, a `SKILLS.md` block and an existing role file (script) 0;
@@ -44,9 +46,9 @@ Committed in `095622a` but **not reviewed, not installed:** scoped Stop (`host/a
 
 ## Not verified
 
-- A real vectorize batch after the hang, stall and Stop changes; a real Stop in Illustrator.
-- **Open bug:** vectorizer.ai stalls uploads from the headless app Chrome ("Processamento 1%"); likely
-  bot detection of the client identity. Evidence: `Documents\VectorizerBridge\agent-debug\slow-vectorize-2026-12-05T17-0*`.
+- The stall exit on a real stall (no stall happened in the 2026-12-07 test), and a Stop while vectorizing.
+- **The 12-05 stall ("Processamento 1%") did not occur on 2026-12-07**; cause still unproven (suspected:
+  client identity of the headless Chrome, or 2-worker bursts). Evidence: `Documents\VectorizerBridge\agent-debug\slow-vectorize-2026-12-05T17-0*`.
 - Reviewer M1 of stability step 2 (ExtendScript read share mode).
 - The team system has not yet been used by a fresh specialist session.
 
@@ -67,18 +69,18 @@ Shared notes `%APPDATA%\Claude\side-session-notes\local_d8f60ab2-cb43-4d7d-b5d8-
 
 ## Open decisions (user)
 
-1. Push the team-system commit on `experimental`.
-2. Identity fix: resume or not; **Test B** (one real upload) needs the user's OK.
-3. Pacing (1 worker and a gap between items as default); lighter browser than Chrome (not studied).
-4. Older items: commit-build CI target, README wording, `INSTALL.md` language, versioning `..\design\`
+1. Push the quick-wins commit on `experimental`.
+2. Next speed step from `docs/VECTORIZE_SPEED_IDEAS.md` (proposed: overlap export with upload; reuse SVG for repeats).
+3. Batch behaviour after a stalled item: keep uploading the rest (today) or stop the batch.
+4. Workers: the user's setting is 2; parallel jobs took 42-45 s on 2026-12-07. Identity fix stays stopped.
+5. Older items: commit-build CI target, README wording, `INSTALL.md` language, versioning `..\design\`
    and `..\tools\`, bug report endpoint, branch protection; Org Manager team board for this folder.
 
 ## Next action
 
 1. With the user's yes: push `experimental` (Command Center).
-2. Fresh Reviewer session on the Stop fix and stall detection in `095622a`; then Installer syncs the
-   reviewed files and checks parity.
-3. Only if the user resumes it: identity fix by Complex Coding from its handoff note.
+2. The speed step the user picks: Complex Coding builds, Reviewer checks, Installer syncs, user tests.
+3. Reviewer should-fix items left for later: 2 rare Stop cases (`stop-fix-review.md`).
 
 ## First message for a fresh session of each role
 

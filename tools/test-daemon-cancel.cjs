@@ -185,6 +185,61 @@ async function fingerprintCases() {
   console.log('ok (e) the marker survives an unanswered health probe');
 }
 
+/* Page parking (speed idea 3): the real daemon/server.js with a fake Chrome (lib.launch) and a fake
+   runJob, in a child process. A finished page is parked on the home page, and the next job on it
+   gets parkedAt; the parking navigation is awaited before the job starts. */
+async function parkingCases() {
+  const parkWork = path.join(base, 'park-work'), parkProfile = path.join(base, 'park-profile');
+  fs.mkdirSync(parkWork); fs.mkdirSync(parkProfile);
+  const parkEvents = path.join(base, 'park-events.jsonl');
+  const src = path.join(base, 'park-daemon.cjs');
+  fs.writeFileSync(src, `
+const fs=require('fs'),path=require('path');
+const root=process.env.MS_ROOT,events=process.env.MS_EVENTS;
+const log=e=>fs.appendFileSync(events,JSON.stringify(e)+'\\n');
+const lib=require(path.join(root,'agent/core/lib.js'));
+let n=0;
+lib.launch=async()=>({newPage:async()=>{const id=++n;let url='about:blank',closed=false;return{_id:id,
+ goto:async u=>{log({ev:'goto',page:id,url:u});await new Promise(r=>setTimeout(r,150));url=u},
+ waitForSelector:async()=>{},url:()=>url,isClosed:()=>closed,close:async()=>{closed=true},
+ setUserAgent:async()=>{},setViewport:async()=>{},setExtraHTTPHeaders:async()=>{},removeAllListeners(){},
+ target:()=>({createCDPSession:async()=>({send:async()=>({}),detach:async()=>{}})})}},
+ on(){},process:()=>({pid:process.pid}),close:async()=>{}});
+const job=require(path.join(root,'agent/vectorizer/job.js'));
+job.runJob=async o=>{log({ev:'run',page:o.page._id,parkedAt:o.parkedAt,url:o.page.url()});fs.writeFileSync(o.statusPath,JSON.stringify({state:'done'}))};
+require(path.join(root,'agent/daemon/server.js')).main();
+`);
+  const child = cp.spawn(process.execPath, [src, '--profile', parkProfile, '--work', parkWork, '--workers', '1'], { env: Object.assign({}, process.env, { MS_ROOT: root, MS_EVENTS: parkEvents }), stdio: 'ignore' });
+  fakes.push(child);
+  const parkRecord = path.join(parkWork, 'agent-daemon.json');
+  const info = () => { try { return JSON.parse(fs.readFileSync(parkRecord, 'utf8')); } catch { return null; } };
+  await until(() => info()?.port);
+  const { port, token } = info();
+  const post = (url, body) => new Promise((resolve, reject) => {
+    const data = JSON.stringify(body || {});
+    const req = require('node:http').request({ host: '127.0.0.1', port, path: url, method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VB-Token': token } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    req.on('error', reject); req.end(data);
+  });
+  const status = (i) => path.join(base, 'park-status-' + i + '.json');
+  const job = (i) => ({ png: 'x.png', out: base, profile: parkProfile, status: status(i) });
+  const state = (i) => { try { return JSON.parse(fs.readFileSync(status(i), 'utf8')).state; } catch { return ''; } };
+  assert.equal(await post('/run', job(1)), 202);
+  await until(() => state(1) === 'done');
+  await wait(100); // the panel notices 'done' 350 ms later at best
+  assert.equal(await post('/run', job(2)), 202);
+  await until(() => state(2) === 'done');
+  const ev = evs(parkEvents);
+  const runs = ev.filter((e) => e.ev === 'run');
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0].parkedAt, 0, 'a pre-warmed page is not parked');
+  assert.equal(runs[1].page, runs[0].page, 'the same pooled page is reused');
+  assert(runs[1].parkedAt > 0, 'the reused page was parked: ' + JSON.stringify(runs[1]));
+  assert.equal(runs[1].url, 'https://vectorizer.ai/', 'the job starts only after the parking navigation finished');
+  assert(!ev.some((e) => e.ev === 'goto' && e.url === 'about:blank'), 'no about:blank between jobs: ' + JSON.stringify(ev));
+  await post('/stop').catch(() => { });
+  console.log('ok a finished Warm Chrome page is parked on the home page and the next job gets parkedAt');
+}
+
 async function until(fn, ms = 4000) {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (fn()) return; await wait(40); }
@@ -377,6 +432,7 @@ async function main() {
     console.log('ok dead stale record clears; live startup timeout refuses fallback and second daemon');
     fs.rmSync(record);
     await fingerprintCases();
+    await parkingCases();
   } finally {
     try { daemon.kill(); } catch { }
     for (const d of fakes) { try { d.kill(); } catch { } }

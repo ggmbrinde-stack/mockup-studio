@@ -102,6 +102,8 @@ export function useVectorizer() {
       /* finishBatch does this too; a cancelled batch must not leave its VB_BATCH
          notes/tags on the document until the next run happens to clear them. */
       try { evalJsx("VB.restoreBatchNotes()", () => { }); } catch { }
+      // The batch's hidden temp document may still be open (closed after the first upload).
+      if (b.tempDocOpen) { b.tempDocOpen = false; try { evalJsx("VB.closeBatchTempDoc ? VB.closeBatchTempDoc() : ''", () => { }); } catch { } }
       actions.events.emit("batch:finished", { cancelled: true, ok: b.ok || 0, failed: b.failed || 0, skipped: b.skipped || 0, total: b.total || 0, docName: b.docName || "" });
     } else {
       actions.setStatus(actions.t("statusCancelled"));
