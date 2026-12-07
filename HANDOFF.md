@@ -8,9 +8,9 @@ Checkpoint **2026-12-07** (fresh Command Center). Older checkpoints live in Git 
 - Branch `experimental`, HEAD `095622a`, nothing unpushed. `main` = tag `3.0.8` = latest GitHub
   release (reported 2026-12-04). Version 3.0.8. Panel bundle in the tree: `dist/assets/index-Br-Eam5R.js`.
 - Uncommitted: only `tmp/` (an unreviewed side CMD: never commit or ship it). The team system is
-  committed on top of `095622a`, not pushed.
-- `coordination/` is now in `.gitignore`, but `coordination/handoffs/complex-coding.md` is tracked
-  (committed in `095622a`), so it stays tracked until the user decides. `boss.md` there is ignored.
+  committed in `2a6dee8`, not pushed.
+- `coordination/` is ignored by Git; `complex-coding.md` was untracked on 2026-12-07 (user's yes) and
+  lives only on this PC now. Its old version stays in Git history (`095622a`).
 - **Installed CEP copy is mixed** (checked with `cmp`/`diff --strip-trailing-cr`): `host/batch.jsx`,
   `host/core.jsx` match the tree; `host/agent.jsx` and `agent/run.js` match `800ab30` (line endings
   differ); `agent/vectorizer/job.js` differs from the tree (reported: it is the reviewed hang-fix
@@ -68,10 +68,9 @@ Shared notes `%APPDATA%\Claude\side-session-notes\local_d8f60ab2-cb43-4d7d-b5d8-
 ## Open decisions (user)
 
 1. Push the team-system commit on `experimental`.
-2. Keep `coordination/handoffs/complex-coding.md` tracked, or untrack it (`git rm --cached`).
-3. Identity fix: resume or not; **Test B** (one real upload) needs the user's OK.
-4. Pacing (1 worker and a gap between items as default); lighter browser than Chrome (not studied).
-5. Older items: commit-build CI target, README wording, `INSTALL.md` language, versioning `..\design\`
+2. Identity fix: resume or not; **Test B** (one real upload) needs the user's OK.
+3. Pacing (1 worker and a gap between items as default); lighter browser than Chrome (not studied).
+4. Older items: commit-build CI target, README wording, `INSTALL.md` language, versioning `..\design\`
    and `..\tools\`, bug report endpoint, branch protection; Org Manager team board for this folder.
 
 ## Next action
