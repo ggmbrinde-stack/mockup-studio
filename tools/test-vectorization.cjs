@@ -11,10 +11,10 @@ const timers = [];
 // A test may set onTimer to move its own clock by each timer's delay before it runs.
 let onTimer = null;
 const later = (fn, ms) => { timers.push([fn, ms || 0]); };
-function flush() {
+function flush(limit = 500) {
   let count = 0;
   while (timers.length) {
-    if (++count > 500) throw Error('timed out draining simulated callbacks');
+    if (++count > limit) throw Error('timed out draining simulated callbacks');
     const [fn, ms] = timers.shift();
     if (onTimer) onTimer(ms);
     fn();
@@ -86,7 +86,7 @@ function panel(h, options = {}) {
     runToken: options.runToken || 0, busy: false, waiting: false, login: false, batch: null,
     update: { channel: 'stable', targets: [], selectedId: '', backups: [], installedCommit: '', selectedBackup: '', available: false, checking: false, downloading: false, staged: false, remoteVersion: '', stagedVersion: '', current: '', statusText: '', notes: '', needsRestart: false, hasBackups: false },
     bridgeFolder: 'C:/test', agentPaths: { run: 'run', profile: 'profile', out: 'out' },
-    daemon: { port: 9999, token: 'test' },
+    daemon: options.daemon || { port: 9999, token: 'test' },
     settings: { pngLongSide: 1700, batchWorkers: options.workers || 2, warmDaemon: !!options.warm, hideOriginal: true },
   };
   const actions = {
@@ -104,6 +104,7 @@ function panel(h, options = {}) {
     if (script.startsWith('VB.closeBatchTempDoc')) return later(() => cb(h.VB.closeBatchTempDoc ? h.VB.closeBatchTempDoc() : '{"ok":true,"closed":false}'));
     if (script.startsWith('VB.agentStart(\'run\'')) {
       launches.push(script);
+      if (options.onLaunch) options.onLaunch(script);
       if (options.deferLaunch) pendingLaunch.push(() => cb('started'));
       else later(() => cb(resultMode === 'launchError' ? 'launch error' : 'started'));
       return;
@@ -340,6 +341,97 @@ for (const [cause, status] of [
   assert.equal(posts.length, 8);
   assert.equal(summary(p).success, true);
   console.log('ok a Warm Chrome that did not grow is used as it is after 5 s');
+}
+
+
+{
+  // Warm Chrome keeper (lib/warm-keeper.ts): auto-restart with bounded retries.
+  const kl = { exports: {} };
+  vm.runInNewContext(stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/warm-keeper.ts'), 'utf8')).replace(/^export /gm, '') +
+    '\nmodule.exports = { newKeeper, keeperShouldStart, keeperStarted, keeperSaw, keeperState, KEEP_WARM_IDLE_MS, RESTART_BACKOFF_MS, MAX_START_ATTEMPTS };', { module: kl, Math, String });
+  const { newKeeper, keeperShouldStart, keeperStarted, keeperSaw, keeperState, KEEP_WARM_IDLE_MS, MAX_START_ATTEMPTS } = kl.exports;
+  // A hard crash leaves a record that goes stale without codeUpdated: restarted like a stopped one.
+  assert.equal(keeperState({ state: 'stale' }), 'stopped');
+  assert.equal(keeperState({ state: 'stale', codeUpdated: true }), 'stale', 'after an update the batch path restarts it when idle');
+  assert.deepEqual(['running', 'starting', 'stopping', 'stopped'].map((st) => keeperState({ state: st })), ['running', 'starting', 'stopping', 'stopped']);
+  assert.equal(keeperState(null), '');
+  assert.equal(keeperShouldStart(newKeeper(), keeperState({ state: 'stale' }), 1e12, 1e12), true, 'a crashed Warm Chrome is restarted');
+  // Never while a batch, a one-shot run or a sign-in is busy: they may hold the profile.
+  assert.equal(keeperShouldStart(newKeeper(), 'stopped', 1e12, 1e12, true), false);
+  const t0 = 1e12;
+  let k = newKeeper();
+  // Stopped (crash, sign-in done, idle exit) while the user is around: start at once.
+  assert.equal(keeperShouldStart(k, 'stopped', t0, t0 - 1000), true);
+  for (const st of ['running', 'ready', 'starting', 'stopping', 'stale', 'unknown', '']) assert.equal(keeperShouldStart(newKeeper(), st, t0, t0), false, st);
+  // Idle exit with the user away for the idle window: no restart until they come back.
+  assert.equal(keeperShouldStart(k, 'stopped', t0, t0 - KEEP_WARM_IDLE_MS), false);
+  assert.equal(keeperShouldStart(k, 'stopped', t0 + 5, t0 + 5), true, 'activity brings it back');
+  // A broken Chrome: attempts back off (15 s, 60 s, 180 s) and stop after MAX_START_ATTEMPTS.
+  let now = t0, starts = 0;
+  for (let i = 0; i < 100 && !k.gaveUp; i++) {
+    keeperSaw(k, 'stopped');
+    if (keeperShouldStart(k, 'stopped', now, now)) { starts++; keeperStarted(k, 'started', now); }
+    now += 5000;
+  }
+  assert.equal(MAX_START_ATTEMPTS, 4);
+  assert.equal(starts, 4, 'four starts, then it gives up');
+  assert.equal(k.gaveUp, true);
+  assert(now - t0 >= 15000 + 60000 + 180000, 'the starts were spread out by the backoff: ' + (now - t0));
+  assert.equal(keeperShouldStart(k, 'stopped', now + 3600000, now + 3600000), false, 'gave up stays given up');
+  // Seen running resets it: the next crash gets a fresh set of attempts.
+  keeperSaw(k, 'running');
+  assert.deepEqual([k.gaveUp, k.attempts], [false, 0]);
+  assert.equal(keeperShouldStart(k, 'stopped', now, now), true);
+  // A refused start because a sign-in holds the profile is not a failure.
+  k = newKeeper();
+  for (let i = 0; i < 10; i++) keeperStarted(k, 'later', t0 + i);
+  assert.deepEqual([k.attempts, k.gaveUp], [0, false]);
+  // A start that fails outright counts too.
+  k = newKeeper();
+  for (let i = 0; i < 4; i++) keeperStarted(k, 'failed', t0);
+  assert.equal(k.gaveUp, true);
+  console.log('ok Warm Chrome keeper: restarts a stopped Chrome while the user is around, backs off, gives up after 4 tries');
+}
+
+{
+  // A Warm Chrome that is still starting at batch start: the batch waits for it (past 20 s), no one-shot run.
+  let calls = 0;
+  const { p, posts } = rampBatch(2, (i, t) => healthy(3000)(t), {
+    daemon: { state: 'starting' },
+    daemonStatus: () => ++calls <= 60 ? { state: 'starting', workers: 3 } : { state: 'ready', workers: 3, port: 9999, token: 'test' },
+  });
+  assert.equal(p.launches.length, 0, 'no one-shot run.js');
+  assert.equal(posts.length, 2);
+  assert(!p.logs.some((m) => /not ready in time/.test(m)), p.logs.join('\n'));
+  assert(p.logs.includes('Waiting for Warm Chrome to get ready…'));
+  assert.equal(summary(p).success, true);
+  console.log('ok a starting Warm Chrome is waited for at batch start (30 s), no one-shot run');
+}
+
+for (const [label, readyAfterMs, oneShot] of [['comes up at 80 s', 80000, 0], ['never comes up', Infinity, 1]]) {
+  // One bound per batch: a Warm Chrome still starting is waited for up to 90 s once; items don't wait again.
+  let clock = 1e12;
+  const t0 = clock;
+  class FakeDate extends Date { static now() { return clock; } }
+  const posts = [], launchedAt = [];
+  onTimer = (ms) => { clock += ms; };
+  let p;
+  try {
+    p = panel(host([item(1, 20, 10, 10), item(50, 80, 15, 15)]), {
+      warm: true, workers: 3, Date: FakeDate, daemon: { state: 'starting' },
+      daemonStatus: () => clock - t0 < readyAfterMs ? { state: 'starting', workers: 3 } : { state: 'ready', workers: 3, port: 9999, token: 'test' },
+      xhr: () => { posts.push(clock); return { status: 202 }; },
+      onLaunch: () => launchedAt.push(clock - t0),
+      status: () => ({ state: 'done', svgPath: 'C:/test/out.svg', time: clock, viaDaemon: !oneShot, warm: !oneShot }),
+    });
+    p.hook.vectorize(); flush(5000);
+  } finally { onTimer = null; }
+  assert.equal(p.launches.length, oneShot * 2, label + ': one-shot runs ' + p.launches.length);
+  assert.equal(posts.length, (1 - oneShot) * 2, label);
+  if (oneShot) assert(Math.max(...launchedAt) <= 95000, 'about 90 s per batch, not per item: ' + launchedAt.join(','));
+  else assert(posts[0] - t0 <= 81000, 'posted as soon as it came up');
+  assert.equal(summary(p).success, true, label);
+  console.log('ok a starting Warm Chrome is waited for once per batch (' + label + (oneShot ? ': per-item runs at ~90 s' : '') + ')');
 }
 
 {
@@ -765,6 +857,7 @@ for (const warm of [false, true]) {
         const src = String(fn);
         const live = () => withDom(dom, new URL(url).pathname, fn);
         if (fn === PROGRESS_PROBE) {
+          if (opts.stopAfter && Date.now() - t0 >= opts.stopAfter) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 })); // Stop pressed
           if (opts.progress && url.endsWith('/images/processing')) dom.process = opts.progress(Date.now() - t0);
           return live();
         }
@@ -929,6 +1022,16 @@ for (const warm of [false, true]) {
     assert.deepEqual([realProbe('Error: Workers overloaded, retrying'), realProbe('Processamento 1%'), realProbe('')], [true, false, false]);
     console.log('ok "workers overloaded" on the page ends the item early as busy (wording inferred, not captured)');
 
+    // Stop during the vectorize wait (Warm Chrome stays up): the job sees 'cancelled' within ~1 s and ends quietly.
+    const stopT0 = Date.now();
+    const vecStop = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined,
+      { stall: true, stopAfter: 1500, slowDiagMs: 60000, reuse: true });
+    assert.equal(vecStop.result.state, 'cancelled', JSON.stringify(vecStop.result));
+    assert.equal(vecStop.status.state, 'cancelled', 'the cancelled status is never overwritten');
+    assert(Date.now() - stopT0 < 8000, 'ended within seconds, not at the stall limit');
+    assert(!vecStop.calls.includes('Fetch.enable'));
+    console.log('ok a Stop during the vectorize wait ends the Warm Chrome job within about a second');
+
     // The probes against the fake DOM with the real ids.
     const probe = (state, pathname, fn) => withDom(Object.assign({ upload: 0, process: 0, href: '#', form: false }, state), pathname, fn);
     assert.deepEqual(probe({ upload: 1, process: 0.01 }, '/images/processing', PROGRESS_PROBE), { path: '/images/processing', upload: 1, process: 0.01 });
@@ -964,7 +1067,7 @@ for (const warm of [false, true]) {
       assert.equal(r.gotos[0], 'https://vectorizer.ai/', label + ': loads the home page as before');
       assert.equal(r.status.timings.parked, undefined, label);
     }
-    console.log('ok a page parked < 10 min on the home page with the form skips its load; anything else loads as before');
+    console.log('ok a page parked < 30 min on the home page with the form skips its load; anything else loads as before');
 
     // A page that closes right after the result is ready never reports 'result'.
     const lateClose = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { closeAfterReady: true });

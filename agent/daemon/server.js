@@ -76,7 +76,8 @@ async function main() {
   const profile = args.profile;
   const work = args.work || (profile ? path.dirname(profile) : '');
   const infoPath = args.info || (work ? path.join(work, 'agent-daemon.json') : '');
-  const idleMs = parseInt(args['idle-ms'], 10) || (10 * 60 * 1000);
+  // REA: an idle parked page sends nothing, and churn (stop/start) looks less like a user than a quiet tab.
+  const idleMs = parseInt(args['idle-ms'], 10) || (60 * 60 * 1000);
   let maxWorkers = parseInt(args.workers, 10);
   if (!isFinite(maxWorkers) || maxWorkers < 1) maxWorkers = 1;
   if (maxWorkers > 4) maxWorkers = 4;
@@ -170,9 +171,11 @@ async function main() {
      (REA: an idle home page opens no worker socket and sends nothing). The page goes back to the
      pool at once with the parking still running; the next job awaits page._vbPark first, and
      runJob checks the page itself before trusting page._vbParkedAt. */
-  function parkPage(page) {
+  function parkPage(page, after) {
     page._vbParkedAt = 0;
     page._vbPark = (async () => {
+      // New pages park one after another (after = the previous page's parking), never in a burst.
+      if (after) { try { await after; } catch (e) {} }
       try {
         await page.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 30000 });
         await page.waitForSelector('#FileInput-Field', { timeout: 15000 });
@@ -195,8 +198,16 @@ async function main() {
 
   // Pre-warm one page per worker. With a single warm page the items that start
   // at the same time still paid a page create + cold navigation each.
+  // Each is parked on the home page too, so even the first job of a worker skips its load.
+  let parking = null;
+  async function addParkedPage() {
+    const page = await newWorkerPage();
+    parkPage(page, parking);
+    parking = page._vbPark;
+    freePages.push(page);
+  }
   for (let i = 0; i < maxWorkers; i++) {
-    try { freePages.push(await newWorkerPage()); } catch (e) { break; }
+    try { await addParkedPage(); } catch (e) { break; }
   }
 
   const server = http.createServer(async (req, res) => {
@@ -223,7 +234,7 @@ async function main() {
           try { if (p && !p.isClosed()) await p.close(); } catch (e) {}
         }
         while (freePages.length + active < maxWorkers) {
-          try { freePages.push(await newWorkerPage()); } catch (e) { break; }
+          try { await addParkedPage(); } catch (e) { break; }
         }
         writeInfo(port);
         return send(res, 200, { ok: true, workers: maxWorkers });

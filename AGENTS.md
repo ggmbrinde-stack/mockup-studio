@@ -72,8 +72,9 @@ Current release: **3.0.8**. `CSXS/manifest.xml` (bundle and both extensions), `m
 - **Agent/daemon:** the Warm Chrome daemon is one browser on `vectorizer-profile` (exclusive lock) with
   reusable pages; pool clamped 1-4; a batch ramps 1-3 workers (`lib/batch-workers.ts`). `/run` acks `202 {accepted,viaDaemon}` when a slot is
   free, `503` when saturated; `run.js` polls its per-job status file and falls back to one-shot only when
-  the daemon is unreachable. Stop daemon runs through `daemon-ctl stop`; never `taskkill` daemon PIDs or
-  delete `agent-daemon.json` after one unanswered `/health` probe (the daemon writes it before Chrome serves).
+  the daemon is unreachable or fails to start. Stop cancels jobs only; only the switch or sign-in stop Warm
+  Chrome (`daemon-ctl stop`); `lib/warm-keeper.ts` restarts it (15/60/180 s, max 4); idle exit 60 min.
+  Never `taskkill` daemon PIDs or delete `agent-daemon.json` after one unanswered `/health` probe.
 - **Panel event bus:** `VB.core.events` / `actions.events` `{on,off,emit}` with `poll:tick`,
   `batch:finished` and `shortcut:changed`; the panel hooks and `App.tsx` depend on these names.
 - **Status/launch:** per-job status files `agent-status-<runToken>-<index>.json`; pre-launch `starting`;

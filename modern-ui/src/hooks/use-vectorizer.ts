@@ -5,6 +5,7 @@ import { effectiveChannel } from "../lib/update-channel";
 import { isFreshUpdateCheck, updateCheckDisplay, updateRunStatus } from "../lib/update-check-display";
 import { recordBugReport } from "../lib/bug-report";
 import { workerCap } from "../lib/batch-workers";
+import { newKeeper, keeperShouldStart, keeperStarted, keeperSaw, keeperState } from "../lib/warm-keeper";
 import { startSignIn, checkSignIn } from "../lib/sign-in-handover";
 
 /* The host scripts are loaded once per panel, whatever React does with its effects. */
@@ -17,6 +18,11 @@ export function useVectorizer() {
      earlier render never read a stale snapshot. */
   const live = useMemo(() => ({ get current() { return actions.live; } }), [actions]);
   const daemonPollTimerRef = useRef<any>(null);
+  // Keeps Warm Chrome up without the user (lib/warm-keeper.ts).
+  const keeperRef = useRef(newKeeper());
+  const keeperBusyRef = useRef(false);
+  const lastActivityRef = useRef(Date.now());
+  const activityCheckRef = useRef(0);
   const updatePollTimerRef = useRef<any>(null);
   const updateTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const updateStartTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -116,12 +122,9 @@ export function useVectorizer() {
       const scope = paths ? JSON.stringify(encodeURIComponent(JSON.stringify(paths))) : "";
       evalJsx(`VB.agentStopAll ? VB.agentStopAll(${scope}) : VB.agentStop()`, (out: string) => {
         if (!wasVectorizing) return;
+        // Stop cancels the jobs only; Warm Chrome is never asked to stop here.
         const failed = String(out || "").indexOf("ok") !== 0;
-        evalJsx("VB.daemonStatus()", (daemon: string) => {
-          const ds = parseResult(daemon);
-          recordBugReport("cancellation", "cancelled", live.current.settings, elapsed,
-            failed ? "failed" : ds?.state === "stopped" ? "stopped" : "unknown");
-        });
+        recordBugReport("cancellation", "cancelled", live.current.settings, elapsed, failed ? "failed" : "not_requested");
       });
       setTimeout(() => { if (hostBridge.hostOk) evalJsx("VB.agentStatus()"); }, 1200);
     }
@@ -295,23 +298,31 @@ export function useVectorizer() {
     poll();
   }, [actions, evalJsx, parseResult]);
 
-  const ensureDaemonRunning = useCallback(() => {
-    if (!hostBridge.hostOk || !live.current.settings.warmDaemon) return;
+  /* onStart: the keeper's callback. Without one this is an explicit start (panel open, the switch
+     turned on), which also gives the keeper a fresh set of attempts. */
+  const ensureDaemonRunning = useCallback((onStart?: (result: "running" | "started" | "failed" | "later") => void) => {
+    if (!onStart) keeperRef.current = newKeeper();
+    if (!hostBridge.hostOk || !live.current.settings.warmDaemon) { onStart?.("later"); return; }
     const want = workerCap(live.current.settings.batchWorkers);
     evalJsx("VB.daemonStatus()", (text: string) => {
       const r = parseResult(text);
       const running = !!(r && (r.state === "running" || r.state === "ready"));
       const cur = parseInt(r && r.workers, 10);
-      if (running && (!isFinite(cur) || cur === want)) { actions.setState({ daemon: { ...live.current.daemon, ...(r as any), ui: "" } }); return; }
+      if (running && (!isFinite(cur) || cur === want)) { actions.setState({ daemon: { ...live.current.daemon, ...(r as any), ui: "" } }); onStart?.("running"); return; }
       actions.setState({ daemon: { ...(r || live.current.daemon), ui: "starting" } as any });
       function startDaemon() {
         evalJsx(`VB.agentStart('daemon-start', '', ${JSON.stringify(String(want))})`, (started: any) => {
           if (String(started) !== "started") {
+            // A sign-in holds the profile: not a failure, the keeper tries again later.
+            const later = /sign-in/i.test(String(started));
+            onStart?.(later ? "later" : "failed");
+            if (later) { actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "" } })); return; }
             recordBugReport("daemon_start", "failed", live.current.settings, 0);
             actions.log("Warm daemon start failed: " + started);
             actions.setState(prev => ({ ...prev, daemon: { ...prev.daemon, ui: "error" } }));
           } else {
-            actions.log(r && r.codeUpdated ? "Warm Chrome restarted: code updated" : "Warm Chrome starting… (workers=" + want + ")");
+            onStart?.("started");
+            if (r && r.codeUpdated) actions.log("Warm Chrome restarted: code updated");
             setTimeout(refreshDaemonStatus, 1500);
             setTimeout(refreshDaemonStatus, 5000);
             setTimeout(refreshDaemonStatus, 10000);
@@ -323,6 +334,28 @@ export function useVectorizer() {
       startDaemon();
     });
   }, [live, actions, evalJsx, parseResult, refreshDaemonStatus]);
+
+  /* Restarts a stopped Warm Chrome (after a sign-in, a crash, or an idle exit once the user is back).
+     Runs from the daemon poll and on panel activity; bounded by the keeper's backoff and attempts. */
+  const keepWarm = useCallback(() => {
+    if (!hostBridge.hostOk || !live.current.settings.warmDaemon || keeperBusyRef.current) return;
+    keeperBusyRef.current = true;
+    evalJsx("VB.daemonStatus()", (text: string) => {
+      const r = parseResult(text) || {};
+      const st = keeperState(r);
+      const k = keeperSaw(keeperRef.current, st);
+      const wasGivenUp = live.current.daemon?.ui === "error";
+      if (r.state || r.ok === false) actions.setState({ daemon: { ...live.current.daemon, ...(r as any), ui: k.gaveUp ? "error" : "" } });
+      if (k.gaveUp && !wasGivenUp) actions.log("Warm Chrome could not start; vectorizing still works, more slowly.");
+      // A batch has its own wait-and-start; a one-shot run or a sign-in may hold the profile.
+      const running = !!(live.current.busy || live.current.waiting || live.current.batch || live.current.login);
+      if (!keeperShouldStart(k, st, Date.now(), lastActivityRef.current, running)) { keeperBusyRef.current = false; return; }
+      ensureDaemonRunning((result) => {
+        keeperBusyRef.current = false;
+        if (result !== "running") keeperStarted(keeperRef.current, result, Date.now());
+      });
+    });
+  }, [live, actions, evalJsx, parseResult, ensureDaemonRunning]);
 
   const stopWarmDaemon = useCallback(() => {
     if (!hostBridge.hostOk) return;
@@ -536,18 +569,32 @@ export function useVectorizer() {
     if (daemonPollTimerRef.current) try { clearTimeout(daemonPollTimerRef.current); } catch { }
     function scheduleDaemonPoll() {
       daemonPollTimerRef.current = setTimeout(() => {
-        if (live.current.settings.warmDaemon) refreshDaemonStatus();
+        if (live.current.settings.warmDaemon) keepWarm();
         scheduleDaemonPoll();
       }, 15000);
     }
     scheduleDaemonPoll();
+    // The user is here: a Warm Chrome that left on idle comes back now (at most every 10 s).
+    const onActivity = () => {
+      const now = Date.now();
+      lastActivityRef.current = now;
+      if (now - activityCheckRef.current < 10000 || !live.current.settings.warmDaemon) return;
+      activityCheckRef.current = now;
+      keepWarm();
+    };
+    window.addEventListener("pointerdown", onActivity, true);
+    window.addEventListener("keydown", onActivity, true);
+    window.addEventListener("focus", onActivity);
     return () => {
+      window.removeEventListener("pointerdown", onActivity, true);
+      window.removeEventListener("keydown", onActivity, true);
+      window.removeEventListener("focus", onActivity);
       actions.events.off("poll:tick", onPoll);
       actions.events.off("batch:finished", onBatchFinished);
       if (daemonPollTimerRef.current) try { clearTimeout(daemonPollTimerRef.current); } catch { }
       disarmUpdate();
     };
-  }, [init, pollOnce, refreshSvgHistory, refreshDaemonStatus, actions.events, live.current.settings.warmDaemon, disarmUpdate]);
+  }, [init, pollOnce, refreshSvgHistory, keepWarm, actions.events, live.current.settings.warmDaemon, disarmUpdate]);
 
   // Expose on window.VBPanel: the components reach the vectorizer through it.
   useEffect(() => {

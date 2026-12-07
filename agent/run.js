@@ -87,6 +87,9 @@ async function pollStatusFile(statusPath, timeoutMs) {
    pile-up that showed up as "stuck: starting". So wait briefly for a warm daemon and
    only drop the file once it is genuinely stale. */
 const DAEMON_WAIT_MS = 20000;
+// A daemon that is still starting (record without a port) gets this long from the start of its
+// start (the record's time), shared by every job: Chrome's launch cap is 60 s.
+const DAEMON_START_WAIT_MS = 75000;
 const DAEMON_STALE_MS = 3 * 60 * 1000;
 function daemonProcessAlive(info) {
   const pids = [info && info.pid, info && info.browserPid];
@@ -222,7 +225,18 @@ async function tryDaemon(args, deps = {}) {
   }
   if (!info.port) {
     if (info.pid && !daemonProcessAlive(info)) { forgetExitedDaemon(infoPath, info); return null; }
-    return { state: 'error', message: 'Warm Chrome is starting or its profile is still in use. Wait for it to stop before retrying.' };
+    // Starting: wait for it (bounded) instead of a one-shot Chrome on the same profile.
+    const began = Number(info.time) > 0 && Number(info.time) <= Date.now() ? Number(info.time) : Date.now();
+    const until = began + (deps.startWaitMs || DAEMON_START_WAIT_MS);
+    while (!info.port && Date.now() < until) {
+      try { writeStatus(args.status, { state: 'launching', message: 'Waiting for Warm Chrome to start...', time: Date.now() }); } catch (e) {}
+      await sleep(deps.startPollMs || 500);
+      const cur = readRecord(infoPath);
+      if (!cur) return null; // the start failed and released the profile: a one-shot run is safe
+      if (cur.pid && !cur.port && !daemonProcessAlive(cur)) { forgetExitedDaemon(infoPath, cur); return null; }
+      info = cur;
+    }
+    if (!info.port) return { state: 'error', message: 'Warm Chrome is starting or its profile is still in use. Wait for it to stop before retrying.' };
   }
   const fresh = Number(info.time || 0) > 0 && (Date.now() - Number(info.time || 0)) < DAEMON_STALE_MS;
   const health = await waitForDaemonHealth(info, fresh ? DAEMON_WAIT_MS : 3000);

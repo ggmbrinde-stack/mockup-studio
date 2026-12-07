@@ -183,6 +183,55 @@ async function fingerprintCases() {
   assert.equal(read()?.token, 'live', 'ctl keeps the marker');
   fs.rmSync(record);
   console.log('ok (e) the marker survives an unanswered health probe');
+
+  // (i) Warm Chrome still starting (record without a port): run.js waits for it, no error, no one-shot.
+  const starting = () => fs.writeFileSync(record, JSON.stringify({ time: Date.now(), pid: process.pid, profile, state: 'starting', workers: 1 }));
+  starting();
+  const waiting = tryDaemon({ work, profile, status: path.join(base, 'job-start.json') }, { startPollMs: 100 });
+  await wait(600);
+  const ready = await startFp(current);
+  const waited = await waiting;
+  assert.equal(waited && waited.state, 'done', JSON.stringify(waited));
+  assert.deepEqual(evs().map(e => e.ev), ['run'], 'the job went to the daemon once it was up');
+  ready.kill(); await exited(ready); fs.rmSync(record, { force: true });
+  // (j) the start fails and its record goes: the profile is free, so the one-shot fallback (null) stays.
+  starting();
+  const failedStart = tryDaemon({ work, profile, status: path.join(base, 'job-start.json') }, { startPollMs: 100 });
+  await wait(300); fs.rmSync(record, { force: true });
+  assert.equal(await failedStart, null);
+  // (k) the wait is bounded.
+  starting();
+  const never = await tryDaemon({ work, profile, status: path.join(base, 'job-start.json') }, { startPollMs: 50, startWaitMs: 400 });
+  assert.equal(never && never.state, 'error');
+  assert.match(never.message, /starting/);
+  fs.rmSync(record, { force: true });
+  // (l) one bound per daemon start, not per job: a start that began 75 s ago gets no new wait.
+  fs.writeFileSync(record, JSON.stringify({ time: Date.now() - 75000, pid: process.pid, profile, state: 'starting', workers: 1 }));
+  const lateT0 = Date.now();
+  const late = await tryDaemon({ work, profile, status: path.join(base, 'job-start.json') }, { startPollMs: 50 });
+  assert.equal(late && late.state, 'error');
+  assert(Date.now() - lateT0 < 2000, 'no second full wait: ' + (Date.now() - lateT0) + ' ms');
+  fs.rmSync(record, { force: true });
+  console.log('ok (i-l) a starting Warm Chrome is waited for once per start (bounded); a failed start falls back to one-shot');
+
+  // (m) A hard-crashed daemon (record with a port, nothing answering) is what the keeper restarts through
+  // ctl start: a dead pid is replaced; a pid that is still alive is never touched and the record stays.
+  const freePort = await new Promise((r) => { const sv = require('node:http').createServer().listen(0, '127.0.0.1', () => { const pt = sv.address().port; sv.close(() => r(pt)); }); });
+  const deadPid = cp.spawnSync(process.execPath, ['-e', '']).pid;
+  const crashed = (pid) => fs.writeFileSync(record, JSON.stringify({ time: Date.now() - 10 * 60 * 1000, pid, port: freePort, profile, workers: 1, state: 'ready', token: 'gone', fingerprint: current }));
+  crashed(process.pid);
+  const held = JSON.parse(ctlStart().stdout.trim().split('\n').pop());
+  assert.equal(held.state, 'profile-busy', 'a live pid keeps the profile: ' + JSON.stringify(held));
+  assert.equal(read()?.pid, process.pid, 'the record is kept, nothing killed');
+  crashed(deadPid);
+  const replaced = ctlStart();
+  const out = JSON.parse(replaced.stdout.trim().split('\n').pop());
+  assert.notEqual(out.pid, deadPid, replaced.stdout);
+  if (out.ok) assert.notEqual(read()?.pid, deadPid, 'a fresh daemon owns the record');
+  else assert.equal(out.state, 'start-timeout', replaced.stdout + replaced.stderr); // no Chrome here
+  cp.spawnSync(process.execPath, [ctl, 'stop', '--work', work], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(read(), null);
+  console.log('ok (m) a crashed Warm Chrome is replaced through ctl start (dead pid only; a live pid is never touched)');
 }
 
 /* Page parking (speed idea 3): the real daemon/server.js with a fake Chrome (lib.launch) and a fake
@@ -200,13 +249,13 @@ const log=e=>fs.appendFileSync(events,JSON.stringify(e)+'\\n');
 const lib=require(path.join(root,'agent/core/lib.js'));
 let n=0;
 lib.launch=async()=>({newPage:async()=>{const id=++n;let url='about:blank',closed=false;log({ev:'newPage',page:id});return{_id:id,
- goto:async u=>{log({ev:'goto',page:id,url:u});await new Promise(r=>setTimeout(r,150));url=u},
+ goto:async u=>{log({ev:'goto',page:id,url:u,t:Date.now()});await new Promise(r=>setTimeout(r,150));url=u},
  waitForSelector:async()=>{},url:()=>url,isClosed:()=>closed,close:async()=>{closed=true;log({ev:'close',page:id})},
  setUserAgent:async()=>{},setViewport:async()=>{},setExtraHTTPHeaders:async()=>{},removeAllListeners(){},
  target:()=>({createCDPSession:async()=>({send:async()=>({}),detach:async()=>{}})})}},
  on(){},process:()=>({pid:process.pid}),close:async()=>{}});
 const job=require(path.join(root,'agent/vectorizer/job.js'));
-job.runJob=async o=>{log({ev:'run',page:o.page._id,parkedAt:o.parkedAt,url:o.page.url()});fs.writeFileSync(o.statusPath,JSON.stringify({state:'done'}))};
+job.runJob=async o=>{log({ev:'run',page:o.page._id,parkedAt:o.parkedAt,url:o.page.url(),png:o.png});if(/cancel/.test(o.png))return{state:'cancelled'};fs.writeFileSync(o.statusPath,JSON.stringify({state:'done'}))};
 require(path.join(root,'agent/daemon/server.js')).main();
 `);
   const child = cp.spawn(process.execPath, [src, '--profile', parkProfile, '--work', parkWork, '--workers', '1'], { env: Object.assign({}, process.env, { MS_ROOT: root, MS_EVENTS: parkEvents }), stdio: 'ignore' });
@@ -231,7 +280,8 @@ require(path.join(root,'agent/daemon/server.js')).main();
   const ev = evs(parkEvents);
   const runs = ev.filter((e) => e.ev === 'run');
   assert.equal(runs.length, 2);
-  assert.equal(runs[0].parkedAt, 0, 'a pre-warmed page is not parked');
+  assert(runs[0].parkedAt > 0, 'the pre-warmed page is parked at start: ' + JSON.stringify(runs[0]));
+  assert.equal(runs[0].url, 'https://vectorizer.ai/', 'its first job starts on the parked home page');
   assert.equal(runs[1].page, runs[0].page, 'the same pooled page is reused');
   assert(runs[1].parkedAt > 0, 'the reused page was parked: ' + JSON.stringify(runs[1]));
   assert.equal(runs[1].url, 'https://vectorizer.ai/', 'the job starts only after the parking navigation finished');
@@ -244,6 +294,10 @@ require(path.join(root,'agent/daemon/server.js')).main();
   assert.equal(await post('/workers', { workers: 3 }), 200);
   assert.equal(info().workers, 3, 'the record shows the new size');
   assert.equal(pages() - before, 2, 'two more pages pre-opened up to the cap');
+  await wait(400);
+  const grown = evs(parkEvents).filter((e) => e.ev === 'goto' && e.page > 1 && e.url === 'https://vectorizer.ai/');
+  assert.equal(grown.length, 2, 'the new pages are parked too: ' + JSON.stringify(grown));
+  assert(grown[1].t - grown[0].t >= 140, 'one after another, not in a burst: ' + JSON.stringify(grown));
   assert.equal(await post('/workers', { workers: 9 }), 200);
   assert.equal(info().workers, 4, 'the 1-4 clamp holds');
   // The real controller asked for 2: it resizes the running daemon instead of stopping it.
@@ -256,6 +310,15 @@ require(path.join(root,'agent/daemon/server.js')).main();
   assert.equal(await post('/run', job(3)), 202, 'the resized daemon still runs jobs');
   await until(() => state(3) === 'done');
   console.log('ok a worker-count change resizes the Warm Chrome pool in place (token, 1-4 clamp, ctl start)');
+  // Stop: the job's status reads 'cancelled', the job ends quietly, the same daemon serves the next job.
+  fs.writeFileSync(status(4), JSON.stringify({ state: 'cancelled', time: Date.now() }));
+  assert.equal(await post('/run', Object.assign(job(4), { png: 'cancel.png' })), 202);
+  await until(() => evs(parkEvents).some((e) => e.ev === 'run' && e.png === 'cancel.png'));
+  assert.equal(state(4), 'cancelled', 'the accept never overwrites a cancelled status');
+  assert.equal(await post('/run', job(5)), 202);
+  await until(() => state(5) === 'done');
+  assert.equal(info().pid, pid, 'Warm Chrome kept running after the Stop');
+  console.log('ok after a Stop the job ends quietly and Warm Chrome serves the next job');
   await post('/stop').catch(() => { });
 }
 
@@ -300,12 +363,12 @@ async function main() {
     '/fixture/agent-status-1-0.json': JSON.stringify({ state:'loading', time:Date.now(), pid:4321, viaDaemon:true }),
     '/fixture/agent-daemon.json': JSON.stringify({ time:Date.now(), pid:4321, port:12345, token:'fixture' }),
   };
-  let stopSeen = false, killed = false;
+  let killed = false;
   const VB = {
     agentPaths: () => ({ work:'/fixture', profile:'/fixture/profile', status:'/fixture/agent-status.json' }),
     _isSafeStatusPath: () => true, readTextFile: p => data[p] || '',
-    fromJSON: JSON.parse, log() {}, _statusKey: () => 'fixture',
-    agentStart: mode => { assert.equal(mode, 'daemon-stop'); assert(data['/fixture/agent-daemon.json']); stopSeen = true; return 'started'; },
+    fromJSON: JSON.parse, toJSON: JSON.stringify, log() {}, _statusKey: () => 'fixture',
+    agentStart: mode => { throw Error('Stop must not stop Warm Chrome: ' + mode); },
     _psLaunch: () => { killed = true; throw Error('must not kill daemon PID'); },
   };
   class FakeFile {
@@ -314,13 +377,14 @@ async function main() {
   }
   vm.runInNewContext(hostStop, { VB, File:FakeFile, Date, Number, parseInt, String });
   assert.equal(VB._agentStopPath('/fixture/agent-status-1-0.json'), 'ok');
-  assert(stopSeen && !killed);
-  assert(data['/fixture/agent-daemon.json'], 'host leaves daemon record for controller');
-  console.log('ok host cancellation hands intact daemon record to stop controller without taskkill');
+  assert(!killed);
+  assert.equal(JSON.parse(data['/fixture/agent-status-1-0.json']).state, 'cancelled', 'the job is told to stop');
+  assert(data['/fixture/agent-daemon.json'], 'the daemon record is untouched');
+  console.log('ok Stop cancels a Warm Chrome job and leaves Chrome warm (no daemon-stop, no taskkill)');
 
   {
-    // R4a: one Stop with several active Warm Chrome items launches daemon-stop once and still
-    // marks every active item cancelled; a finished item is left alone.
+    // R4a: one Stop with several active Warm Chrome items marks every active item cancelled and
+    // never stops Warm Chrome; a finished item is left alone.
     const stopAll = hostSource.slice(hostSource.indexOf('VB._agentStopPath = function'), hostSource.indexOf('/* --- Safe updater bridge'));
     const files = {
       '/fixture/agent-status-9-0.json': JSON.stringify({ state:'vectorizing', time:Date.now(), pid:4321, viaDaemon:true }),
@@ -344,14 +408,15 @@ async function main() {
     }
     vm.runInNewContext(stopAll, { VB: VB2, File: File2, Folder: Folder2, Date, Number, parseInt, String, decodeURIComponent });
     assert.equal(VB2.agentStopAll(), 'ok');
-    assert.deepEqual(stops, ['daemon-stop'], 'one daemon-stop per Stop: ' + stops.join(','));
+    assert.deepEqual(stops, [], 'no daemon-stop on Stop: ' + stops.join(','));
     for (const i of [0, 1, 2]) assert.equal(JSON.parse(files['/fixture/agent-status-9-' + i + '.json']).state, 'cancelled', 'item ' + i);
     assert.equal(JSON.parse(files['/fixture/agent-status-9-3.json']).state, 'done', 'a finished item is untouched');
-    // A single-item stop (no shared marker) still launches its own daemon-stop.
+    // A single-item stop: cancelled too, still no daemon-stop.
     files['/fixture/agent-status-9-0.json'] = JSON.stringify({ state:'vectorizing', time:Date.now(), pid:4321, viaDaemon:true });
     assert.equal(VB2.agentStop('/fixture/agent-status-9-0.json'), 'ok');
-    assert.deepEqual(stops, ['daemon-stop', 'daemon-stop']);
-    console.log('ok R4a: one Stop launches daemon-stop once and cancels every active item');
+    assert.equal(JSON.parse(files['/fixture/agent-status-9-0.json']).state, 'cancelled');
+    assert.deepEqual(stops, []);
+    console.log('ok R4a: one Stop cancels every active Warm Chrome item and keeps Chrome warm');
   }
 
   {
@@ -402,7 +467,7 @@ async function main() {
     reset(); stops.length = 0; launches.length = 0;
     const scope = encodeURIComponent(JSON.stringify(['/fixture/agent-status-2-0.json', '/fixture/agent-status-2-1.json', 'C:/elsewhere/agent-status-9-9.json']));
     assert.equal(VB3.agentStopAll(scope), 'ok');
-    assert.deepEqual(stops, ['daemon-stop'], 'one daemon-stop for the current daemon-served item');
+    assert.deepEqual(stops, [], 'the current Warm Chrome item is cancelled, Chrome is not stopped');
     assert.deepEqual([state('2-0'), state('2-1')], ['cancelled', 'cancelled']);
     assert.deepEqual([state('1-0'), state('1-1')], ['result', 'vectorizing'], 'files outside the list are untouched');
 

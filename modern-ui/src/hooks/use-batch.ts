@@ -12,6 +12,9 @@ const ITEM_WATCHDOG_MS = 360000;
 // run.js may sit in 'launching' (rewritten every 900 ms) for a slot or a stale-daemon restart:
 // up to ~330 s drain + 60 s start + 120 s slot wait. Its s.time age check never fires then.
 const LAUNCH_LIMIT_MS = 600000;
+// How long a batch waits for a Warm Chrome that is starting. The one bound per batch: items don't
+// wait again, and run.js counts its own wait from the daemon's start, not from each item.
+const WARM_START_WAIT_MS = 90000;
 
 /* A worker slot is freed once per item: when its agent run is done (S4), or when it fails or is skipped. */
 function freeSlot(b: any, j: any) {
@@ -544,10 +547,11 @@ export function useBatch() {
 
   const waitForWarmDaemon = useCallback((workers: number, token: number, done: () => void, batchOverride?: any) => {
     const deadline = Date.now() + 20000;
+    // A daemon that is starting gets its whole start (Chrome's launch cap is 60 s), not a one-shot run.
+    const startDeadline = Date.now() + WARM_START_WAIT_MS;
     // A stale daemon is restarted only once its runs finish, so allow up to one job timeout.
     const staleDeadline = Date.now() + 330000;
-    let lastStart = 0, sawStale = false;
-    actions.log("Waiting for warm Chrome (workers=" + workers + ") …");
+    let lastStart = 0, sawStale = false, first = true;
     function poll() {
       if (token !== live.current.runToken || !(live.current.batch || batchOverride)) return;
       evalJsx("VB.daemonStatus()", (text: string) => {
@@ -556,6 +560,8 @@ export function useBatch() {
         if (s && (s.port || s.state)) actions.setState({ daemon: s as any });
         const running = (s.state === "running" || s.state === "ready");
         const cur = parseInt(s.workers, 10);
+        if (first && !running) actions.log("Waiting for Warm Chrome to get ready…");
+        first = false;
         if (running && (!isFinite(cur) || cur >= workers)) {
           if (sawStale) actions.log("Warm Chrome restarted: code updated");
           return done();
@@ -573,9 +579,9 @@ export function useBatch() {
             if (String(r) !== "started") actions.log("Warm Chrome start failed: " + r);
           });
         }
-        if (Date.now() > (sawStale ? staleDeadline : deadline)) {
+        if (Date.now() > (sawStale ? staleDeadline : s.state === "starting" ? startDeadline : deadline)) {
           if (sawStale) staleFailedRef.current = true;
-          actions.log(sawStale ? "Warm Chrome did not restart in time; the remaining items fail." : "Warm Chrome was not ready in 20s; continuing with per-item launches.");
+          actions.log(sawStale ? "Warm Chrome did not restart in time; the remaining items fail." : "Warm Chrome was not ready in time; continuing with per-item launches.");
           return done();
         }
         setTimeout(poll, 500);

@@ -242,7 +242,7 @@ function stalledRead(r) {
 // (two parallel jobs at 42-45 s), so keep a wide margin.
 const SITE_STALL_MS = 90000;
 // A parked daemon page (on the home page with the upload form) is reused only when younger than this.
-const PARK_MAX_MS = 10 * 60 * 1000;
+const PARK_MAX_MS = 30 * 60 * 1000; // REA: an idle home page has no timers that go stale; reload after 30 min anyway
 
 /* The visible modal's structure for agent-debug: tags, the class, id, role, aria, style and max attributes
    and short labels only (no links, sources, long text or input values), capped at 30 KB. */
@@ -309,6 +309,8 @@ async function runJob(opts) {
   // Every status says who runs the job: Stop may end a one-shot run.js, never Warm Chrome by pid.
   const owner = opts.viaDaemon ? { viaDaemon: true } : { oneShot: true };
   const report = body => { if (!writeJobStatus(statusPath, Object.assign({}, owner, body))) throw CANCELLED; };
+  // Stop marks the status 'cancelled' and leaves Warm Chrome running: the long waits check it too.
+  const cancelled = () => { try { return JSON.parse(fs.readFileSync(statusPath, 'utf8')).state === 'cancelled'; } catch (e) { return false; } };
 
   if (!png || !outDir || !profile || !statusPath) throw new Error('missing --png/--out/--profile/--status');
   if (!fs.existsSync(png)) throw new Error('input PNG not found: ' + png);
@@ -426,6 +428,7 @@ async function runJob(opts) {
       const now = Date.now();
       if (now - progressAt >= 1000) {
         progressAt = now;
+        if (cancelled()) throw CANCELLED;
         let read = null;
         try { read = await page.evaluate(PROGRESS_PROBE); } catch (e) { read = null; }
         let busy = false;

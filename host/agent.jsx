@@ -385,12 +385,13 @@ VB.agentStatus = function (statusPath) {
   } catch (e) { return ""; }
 };
 
-/* Stops one run by its status file. once: optional {daemonStop:false}, shared by agentStopAll so a
-   Stop launches daemon-stop once. maxAgeMs: ignore statuses older than this (default 30 min).
-   Ownership is positive only: a status marked viaDaemon by the current daemon gets a daemon-stop;
-   one marked oneShot gets its run.js process tree ended, found by command line (status path), never
-   by a pid read from the file. Anything else (unmarked, or written by an earlier daemon) is a
-   leftover: it is marked cancelled and no process is touched. Never taskkill a daemon pid. */
+/* Stops one run by its status file. once: unused, kept for callers. maxAgeMs: ignore statuses older
+   than this (default 30 min). Ownership is positive only: a status marked viaDaemon by the current
+   daemon is marked cancelled and Warm Chrome keeps running (the job sees 'cancelled' within about a
+   second and gives its page back); one marked oneShot gets its run.js process tree ended, found by
+   command line (status path), never by a pid read from the file. Anything else (unmarked, or written
+   by an earlier daemon) is a leftover: it is marked cancelled and no process is touched. Stop never
+   stops Warm Chrome (only the settings switch and sign-in do) and never taskkills a daemon pid. */
 VB._agentStopPath = function (statusPath, once, maxAgeMs) {
   try {
     var p = VB.agentPaths();
@@ -424,11 +425,6 @@ VB._agentStopPath = function (statusPath, once, maxAgeMs) {
           VB.log("agentStop: leftover from an earlier Warm Chrome, nothing to stop key=" + key);
           return "ok";
         }
-        if (!once || !once.daemonStop) {
-          var stopStarted = VB.agentStart("daemon-stop", "");
-          if (stopStarted !== "started") return stopStarted;
-          if (once) once.daemonStop = true;
-        }
       } else {
         // Legacy cancellation may already have removed the pointer. Retain the known
         // process identities as a profile guard; never taskkill an unverified PID.
@@ -440,8 +436,8 @@ VB._agentStopPath = function (statusPath, once, maxAgeMs) {
         }
         return "error: warm Chrome record was missing; wait until its profile is free before retrying.";
       }
-      markCancelled("Cancelled (warm daemon stop requested).");
-      VB.log("agentStop: cancelled daemon-served run (waiting for verified daemon stop)");
+      markCancelled("Cancelled.");
+      VB.log("agentStop: cancelled a Warm Chrome job key=" + key + "; Chrome stays warm");
       return "ok";
     }
     var statusNeedle = String(sp).replace(/\\/g, "/").toLowerCase();
@@ -473,7 +469,7 @@ VB._agentStopPath = function (statusPath, once, maxAgeMs) {
   } catch (e) { VB.log("agentStop error: " + e); return "error: " + e; }
 };
 
-/* Stop a specific run (statusPath) or default run. Also kills daemon-served runs cleanly. */
+/* Stop a specific run (statusPath) or default run. A Warm Chrome job is cancelled, Chrome stays warm. */
 VB.agentStop = function (statusPath) { return VB._agentStopPath(statusPath); };
 
 /* Stop the current batch: pathList is encodeURIComponent(JSON array of its status paths), sent by
