@@ -139,25 +139,159 @@ async function acceptSizeDialog(page) {
   }
 }
 
-/* Waits once for the site to either start processing or show its size dialog, instead of
-   polling for the dialog blindly (~3 s per item; the batch PNGs are capped below its limit).
-   The dialog can only appear before processing starts. Returns 'dialog', 'busy' or 'timeout'. */
-async function uploadOutcome(page, timeoutMs) {
+/* vectorizer.ai shows its size dialog only above its 3 MP input limit. Reads width x height
+   from the PNG's IHDR chunk; 0 when the file is not a readable PNG (the caller then keeps the
+   dialog check). The live progress overlay could not be detected reliably, so the size decides. */
+const SITE_MAX_PIXELS = 3000000;
+function pngPixels(file) {
+  let fd = null;
   try {
-    const handle = await page.waitForFunction(() => {
-      const shown = el => !!el && el.offsetParent !== null;
-      if (shown(document.getElementById('App-Progress-Dialog')) || shown(document.getElementById('App-ProgressLightbox'))) return 'busy';
-      const a = document.querySelector('.App-downloadLink');
-      if (a && /^\/images\/[^/#]+/.test((a.getAttribute('href') || '').split('#')[0])) return 'busy';
-      const dialog = Array.from(document.querySelectorAll('div,section,aside,form'))
-        .some(el => el.offsetParent && /megapixel|megapíxel|size limit|limite de tamanho/i.test(el.innerText || ''));
-      return dialog ? 'dialog' : false;
-    }, { timeout: timeoutMs, polling: 150 });
-    return await handle.jsonValue();
+    fd = fs.openSync(file, 'r');
+    const head = Buffer.alloc(24);
+    if (fs.readSync(fd, head, 0, 24, 0) < 24) return 0;
+    if (head.readUInt32BE(0) !== 0x89504e47 || head.readUInt32BE(4) !== 0x0d0a1a0a || head.toString('ascii', 12, 16) !== 'IHDR') return 0;
+    return head.readUInt32BE(16) * head.readUInt32BE(20);
   } catch (e) {
-    return 'timeout';
+    return 0;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (e) { } }
   }
 }
+
+// Thrown by pollPage when the page or its browser is gone (Warm Chrome stopped, panel closed).
+const PAGE_CLOSED = { pageClosed: true };
+function isClosed(page) { try { return !!(page && page.isClosed && page.isClosed()); } catch (e) { return false; } }
+function isClosedError(e, page) {
+  return isClosed(page) || /Target closed|Session closed|Connection closed|browser has disconnected|detached Frame/i.test(String((e && e.message) || e));
+}
+
+/* Polls the page from Node: every look is a fresh evaluate in whatever document is loaded. After
+   an upload the site moves the page from / to /images/<id>/edit (seen in real runs); an in-page
+   waitForFunction started before that move can be left stranded, which hung batches in
+   'vectorizing'. A look that fails mid-navigation is simply retried. Returns the last result. */
+async function pollPage(page, probe, timeoutMs, everyMs, onTick) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  for (;;) {
+    try { last = await page.evaluate(probe); }
+    catch (e) { if (isClosedError(e, page)) throw PAGE_CLOSED; last = null; }
+    if (last && last.ready) return last;
+    if (onTick) await onTick();
+    if (Date.now() >= deadline) return last;
+    if (isClosed(page)) throw PAGE_CLOSED;
+    await sleep(everyMs);
+  }
+}
+
+// Done vectorizing: no progress overlay, and the result's download link points at /images/<id>.
+const RESULT_PROBE = () => {
+  const shown = el => !!el && el.offsetParent !== null;
+  if (shown(document.getElementById('App-Progress-Dialog')) || shown(document.getElementById('App-ProgressLightbox'))) return { ready: false };
+  const a = document.querySelector('.App-downloadLink');
+  return { ready: !!a && /^\/images\/[^/#]+/.test((a.getAttribute('href') || '').split('#')[0]) };
+};
+// Fallback after the main wait: any enabled download link.
+const LINK_ENABLED_PROBE = () => {
+  const a = document.querySelector('.App-downloadLink');
+  return { ready: !!a && a.getAttribute('aria-disabled') !== 'true' };
+};
+// What a slow page looks like, for agent-debug. Paths only: no query strings or tokens.
+const SLOW_STATE_PROBE = () => {
+  const vis = el => (el ? (el.offsetParent !== null ? 'visible' : 'hidden') : 'absent');
+  const a = document.querySelector('.App-downloadLink');
+  const dialogs = Array.from(document.querySelectorAll('[role="dialog"],[class*="Dialog"],[class*="Lightbox"],[class*="modal"]'))
+    .filter(el => el.offsetParent !== null)
+    .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 200)).filter(Boolean).slice(0, 4);
+  return {
+    path: location.pathname,
+    progressDialog: vis(document.getElementById('App-Progress-Dialog')),
+    progressLightbox: vis(document.getElementById('App-ProgressLightbox')),
+    downloadLink: vis(a),
+    downloadLinkPath: a ? (a.getAttribute('href') || '').split('#')[0].split('?')[0] : '',
+    downloadLinkDisabled: a ? a.getAttribute('aria-disabled') : null,
+    dialogs,
+  };
+};
+
+/* The site's own "Processamento" progress (0..1), read from its visible processing modal, or
+   null when it cannot be read. The site's modal has no known ids yet (our #App-Progress-* ids are
+   stale), so: find the visible label, then in its row the widest text-free box (the track) and
+   the widest box inside it (the fill), measured with getBoundingClientRect so a CSS transform
+   counts. A track without child elements is unreadable (null): never guess a value. */
+const PROGRESS_PROBE = () => {
+  const label = /^(processamento|processing|procesamiento|traitement|verarbeitung|elaborazione)$/i;
+  let lab = null;
+  for (const el of document.querySelectorAll('div,span,label,p,td,th,dt,li')) {
+    if (el.children.length === 0 && el.offsetParent !== null && label.test((el.textContent || '').trim())) { lab = el; break; }
+  }
+  if (!lab) return null;
+  for (let row = lab.parentElement, depth = 0; row && depth < 3; row = row.parentElement, depth++) {
+    const bar = row.querySelector('progress,[role="progressbar"]');
+    if (bar) {
+      const max = Number(bar.getAttribute('max') || bar.getAttribute('aria-valuemax') || 100);
+      const now = Number(bar.tagName === 'PROGRESS' ? bar.value : bar.getAttribute('aria-valuenow'));
+      if (isFinite(now) && max > 0) return { value: Math.max(0, Math.min(1, now / max)), how: 'aria' };
+    }
+    let track = null, trackW = 0;
+    for (const el of row.querySelectorAll('*')) {
+      if (el.contains(lab) || (el.textContent || '').trim()) continue;
+      const w = el.getBoundingClientRect().width;
+      if (w > trackW) { track = el; trackW = w; }
+    }
+    if (track && trackW > 20) {
+      if (!track.children.length) return null;
+      let fill = 0;
+      for (const el of track.querySelectorAll('*')) fill = Math.max(fill, el.getBoundingClientRect().width);
+      return { value: Math.max(0, Math.min(1, fill / trackW)), how: 'width' };
+    }
+  }
+  return null;
+};
+
+/* The visible modal's structure for agent-debug: tags, the class, id, role, aria, style and max attributes
+   and short labels only (no links, sources, long text or input values), capped at 30 KB. */
+const MODAL_HTML_PROBE = () => {
+  const dlg = Array.from(document.querySelectorAll('[role="dialog"],[class*="Dialog"],[class*="Lightbox"],[class*="modal"]'))
+    .find(el => el.offsetParent !== null);
+  if (!dlg) return '';
+  const keep = /^(class|id|role|style|max|aria-[a-z]+)$/i;
+  const out = [];
+  let size = 0;
+  const push = t => { out.push(t); size += t.length; };
+  const walk = (el, depth) => {
+    if (size > 30000 || depth > 30) return;
+    const tag = el.tagName.toLowerCase();
+    const attrs = Array.from(el.attributes).filter(a => keep.test(a.name))
+      .map(a => ' ' + a.name + '="' + String(a.value).replace(/"/g, "'").slice(0, 200) + '"').join('');
+    push('<' + tag + attrs + '>');
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3) { const t = (node.textContent || '').trim(); if (t && t.length <= 40) push(t.replace(/[<>]/g, '')); }
+      else if (node.nodeType === 1) walk(node, depth + 1);
+    }
+    push('</' + tag + '>');
+  };
+  walk(dlg, 0);
+  return out.join('').slice(0, 30000);
+};
+
+/* Once per job, when vectorizing passes the threshold (or stalls): a screenshot, the page state
+   and the modal's structure, so the next hang explains itself. */
+async function saveSlowState(page, debugDir, stamp, elapsedMs) {
+  let state = null, progress = null, modal = '';
+  try { state = await page.evaluate(SLOW_STATE_PROBE); } catch (e) { state = { error: String((e && e.message) || e).slice(0, 200) }; }
+  try { progress = await page.evaluate(PROGRESS_PROBE); } catch (e) { progress = null; }
+  try { modal = await page.evaluate(MODAL_HTML_PROBE); } catch (e) { modal = ''; }
+  const body = Object.assign({ elapsedMs, url: pathOf(page.url()), siteProgress: progress }, state);
+  console.error('slow vectorize: ' + JSON.stringify(body));
+  if (!debugDir) return;
+  try { fs.mkdirSync(debugDir, { recursive: true }); } catch (e) { }
+  try { fs.writeFileSync(path.join(debugDir, 'slow-vectorize-' + stamp + '.txt'), JSON.stringify(body, null, 2)); } catch (e) { }
+  if (modal) { try { fs.writeFileSync(path.join(debugDir, 'slow-vectorize-' + stamp + '.html'), modal); } catch (e) { } }
+  await saveShot(page, debugDir, 'slow-vectorize-' + stamp + '.png');
+}
+
+// Thrown by the vectorize watcher when the site's own progress stops moving.
+class SiteStalled { constructor(pct) { this.pct = pct; } }
 
 // Thrown by report() when Stop has marked the status 'cancelled': runJob ends quietly.
 const CANCELLED = { cancelled: true };
@@ -174,7 +308,9 @@ async function runJob(opts) {
   const timings = {};
   let lapT = runT0;
   const lap = name => { const now = Date.now(); timings[name] = now - lapT; lapT = now; };
-  const report = body => { if (!writeJobStatus(statusPath, body)) throw CANCELLED; };
+  // Every status says who runs the job: Stop may end a one-shot run.js, never Warm Chrome by pid.
+  const owner = opts.viaDaemon ? { viaDaemon: true } : { oneShot: true };
+  const report = body => { if (!writeJobStatus(statusPath, Object.assign({}, owner, body))) throw CANCELLED; };
 
   if (!png || !outDir || !profile || !statusPath) throw new Error('missing --png/--out/--profile/--status');
   if (!fs.existsSync(png)) throw new Error('input PNG not found: ' + png);
@@ -240,17 +376,17 @@ async function runJob(opts) {
     await input.uploadFile(png);
     lap('uploadMs');
 
-    // Accept the site's size reduction if it asks; otherwise go on as soon as it is processing.
+    // At or below the site's limit there is no size dialog to wait for. Above it, or for a PNG
+    // whose size cannot be read, give the site a moment to ask and accept its reduction.
     let sizeDialog = false;
-    const outcome = await uploadOutcome(page, 3000);
-    if (outcome === 'dialog') {
-      // Its OK button may render a moment after the text.
+    const pixels = pngPixels(png);
+    if (pixels > 0 && pixels <= SITE_MAX_PIXELS) {
+      timings.dialogSkipped = true;
+    } else {
       for (let i = 0; i < 10 && !sizeDialog; i++) {
         sizeDialog = await acceptSizeDialog(page);
         if (!sizeDialog) await sleep(300);
       }
-    } else if (outcome === 'timeout') {
-      sizeDialog = await acceptSizeDialog(page); // one last look, as the old poll's final try
     }
     lap('dialogMs');
     if (sizeDialog) {
@@ -259,26 +395,52 @@ async function runJob(opts) {
     }
 
     report({ state: 'vectorizing' });
+    // Start watching only once the site has taken the upload: it moves the page to
+    // /images/<id>/edit. Capped at 3 s; without that signal the polling below is still safe.
+    const ackT0 = Date.now();
+    while (!/^\/images\//.test(pathOf(page.url())) && Date.now() - ackT0 < 3000) {
+      if (isClosed(page)) break;
+      await sleep(100);
+    }
+    timings.uploadAck = /^\/images\//.test(pathOf(page.url()));
+    const vecT0 = Date.now();
+    const slowMs = opts.slowDiagMs || 45000; // normal runs take ~7 s; leaves room before the stall limit
+    const stallMs = opts.stallMs || 60000;
+    let slowSaved = false;
+    const snapshot = async () => {
+      if (slowSaved) return;
+      slowSaved = true;
+      // Diagnostics must never hold up the job: at most 3 s.
+      await Promise.race([saveSlowState(page, debugDir, runStamp, Date.now() - vecT0).catch(() => {}), sleep(3000)]);
+    };
+    // The site's own progress: if it has not moved for stallMs, it is not processing this image.
+    let progress = null, progressSince = vecT0, progressAt = 0;
+    const onTick = async () => {
+      const now = Date.now();
+      if (now - progressAt >= 2000) {
+        progressAt = now;
+        let read = null;
+        try { read = await page.evaluate(PROGRESS_PROBE); } catch (e) { read = null; }
+        const value = read && typeof read.value === 'number' ? read.value : null;
+        if (value === null || progress === null || Math.abs(value - progress) >= 0.005) { progress = value; progressSince = now; }
+        else if (now - progressSince >= stallMs) { await snapshot(); throw new SiteStalled(Math.round(value * 100)); }
+      }
+      if (now - vecT0 >= slowMs) await snapshot();
+    };
     try {
-      // polling: background pages get no requestAnimationFrame, so the default
-      // rAF polling never fires for the second parallel item.
-      await page.waitForFunction(() => {
-        const progress = document.getElementById('App-Progress-Dialog');
-        if (progress && progress.offsetParent !== null) return false;
-        const lightbox = document.getElementById('App-ProgressLightbox');
-        if (lightbox && lightbox.offsetParent !== null) return false;
-        const a = document.querySelector('.App-downloadLink');
-        return !!a && /^\/images\/[^/#]+/.test((a.getAttribute('href') || '').split('#')[0]);
-        // vectorizer.ai asks clients for an idle timeout of at least 180s; 120s used to
-        // abort traces that were still running (reported afterwards as "no download").
-      }, { timeout: Math.min(240000, Math.max(60000, timeout - 5000)), polling: 250 });
+      // vectorizer.ai asks clients for an idle timeout of at least 180s; 120s used to
+      // abort traces that were still running (reported afterwards as "no download").
+      const done = await pollPage(page, RESULT_PROBE, Math.min(240000, Math.max(60000, timeout - 5000)), 250, onTick);
+      if (!done || !done.ready) await pollPage(page, LINK_ENABLED_PROBE, 30000, 250, onTick);
     } catch (e) {
-      try {
-        await page.waitForFunction(() => {
-          const a = document.querySelector('.App-downloadLink');
-          return !!a && a.getAttribute('aria-disabled') !== 'true';
-        }, { timeout: 30000, polling: 250 });
-      } catch (e2) { }
+      if (e instanceof SiteStalled) {
+        const err = makeRunError('vectorizer.ai is not processing your image (stuck at ' + e.pct + '%). Try again later.');
+        report(err); return err;
+      }
+      if (e !== PAGE_CLOSED) throw e;
+      // Never 'result' from a closed page. report() ends quietly if Stop already wrote 'cancelled'.
+      const err = makeRunError('The vectorizer.ai page closed before the result was ready (Warm Chrome stopped).');
+      report(err); return err;
     }
     lap('vectorizeMs');
 
@@ -296,6 +458,10 @@ async function runJob(opts) {
       }
     } catch (e) { if (e === CANCELLED) throw e; }
 
+    if (isClosed(page)) {
+      const err = makeRunError('The vectorizer.ai page closed before the result was ready (Warm Chrome stopped).');
+      report(err); return err;
+    }
     report({ state: 'result' });
 
     // The result page swaps its DOM shortly after the progress overlay disappears,
@@ -461,5 +627,5 @@ async function runJob(opts) {
   }
 }
 
-module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN };
+module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN, pngPixels, PROGRESS_PROBE, MODAL_HTML_PROBE };
 

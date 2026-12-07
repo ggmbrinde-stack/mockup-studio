@@ -19,7 +19,14 @@ function flush() {
 function host(selection) {
   const pngs = new Map();
   const doc = { name: 'art.ai', fullName: 'C:/art.ai', selection, pageItems: selection };
-  const app = { activeDocument: doc, documents: [doc] };
+  const stats = { adds: 0, closes: 0, itemsBeforeDuplicate: [], keepCopies: false, userActivations: 0 };
+  // Like Illustrator: a new document becomes active, closing the active one activates another.
+  let active = doc;
+  const app = {
+    documents: [doc],
+    get activeDocument() { return active; },
+    set activeDocument(d) { if (d === doc) stats.userActivations++; active = d; }, // explicit switches to the user doc
+  };
   app.documents.add = () => {
     const temp = { pageItems: [], close() { app.documents.splice(app.documents.indexOf(temp), 1); } };
     app.documents.push(temp);
@@ -47,18 +54,25 @@ function host(selection) {
   for (const it of selection) {
     it.typename = 'PathItem';
     it.note = it.note || '';
-    it.duplicate = (temp) => { temp.pageItems.push({ box: it.box }); };
+    it.duplicate = (temp) => {
+      stats.itemsBeforeDuplicate.push(temp.pageItems.length);
+      const copy = { box: it.box, remove() { if (!stats.keepCopies) temp.pageItems.splice(temp.pageItems.indexOf(copy), 1); } };
+      temp.pageItems.push(copy);
+      return copy;
+    };
   }
   app.documents.add = () => {
+    stats.adds++;
     const temp = {
-      pageItems: [], close() { app.documents.splice(app.documents.indexOf(temp), 1); },
+      pageItems: [], close() { stats.closes++; app.documents.splice(app.documents.indexOf(temp), 1); if (active === temp) active = app.documents[0] || null; },
       exportFile(file) { pngs.set(file.fsName, 100); },
     };
     app.documents.push(temp);
+    active = temp;
     return temp;
   };
   vm.runInNewContext(fs.readFileSync(path.join(root, 'host/batch.jsx'), 'utf8'), ctx);
-  return { VB, doc, app };
+  return { VB, doc, app, stats };
 }
 
 function panel(h, options = {}) {
@@ -286,20 +300,92 @@ for (const [label, stuck, detail] of [
 }
 
 {
-  // S6: timings are optional. With them the log shows the split; without them (older agent) it still logs.
-  const withT = panel(host([item(1, 20, 10, 10)]), {
-    status: () => ({ state: 'done', svgPath: 'C:/test/out.svg', time: Date.now(), elapsedMs: 9000, warm: true,
-      timings: { loadMs: 1200, uploadMs: 300, dialogMs: 40, vectorizeMs: 6000, downloadMs: 500 }, resultGoto: 'a -> b' }),
+  // PERF lines (S6 + performance tool part 1): the real host prepareBatch reports per-step export
+  // timings; with Warm Chrome timings the item line has the whole split, and the batch summary
+  // averages it and names the slowest stage.
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  const prep = JSON.parse(h.VB.prepareBatch(1700));
+  const STEP_KEYS = ['tagMs', 'prepMs', 'duplicateMs', 'activateMs', 'fitMs', 'exportMs', 'clearMs', 'totalMs'];
+  for (const it of prep.items) for (const k of STEP_KEYS) assert.equal(typeof it.exportSteps[k], 'number', 'exportSteps.' + k);
+  // One reused temp document: created on the first item, closed after the last.
+  assert.deepEqual(prep.items.map((it) => [typeof it.exportSteps.addMs, typeof it.exportSteps.closeMs, typeof it.exportSteps.reactivateMs]),
+    [['number', 'undefined', 'undefined'], ['undefined', 'number', 'number']]);
+  assert.deepEqual(Object.keys(prep).sort(), ['count', 'docFullName', 'docName', 'items', 'jobId', 'ok', 'pngPaths'], 'prepareBatch keeps its fields');
+  const withT = panel(host([item(1, 20, 10, 10), item(50, 80, 15, 15)]), {
+    warm: true,
+    status: () => ({ state: 'done', svgPath: 'C:/test/out.svg', time: Date.now(), elapsedMs: 9000, warm: true, viaDaemon: true,
+      timings: { loadMs: 1200, uploadMs: 300, dialogMs: 40, vectorizeMs: 6000, downloadMs: 500 }, resultGoto: '/ -> /images/x' }),
   });
   run(withT);
-  const line = withT.logs.find((m) => /^Item 1 timings:/.test(m));
-  assert.match(line, /load 1200 ms, upload 300 ms, size check 40 ms, vectorize 6000 ms, download 500 ms, agent total 9000 ms, place \d+ ms \(warm\) \| result page a -> b/);
-  const without = panel(host([item(1, 20, 10, 10)]));
+  const start = withT.logs.find((m) => /^PERF batch-start /.test(m));
+  assert.match(start, /^PERF batch-start items=2 workers=2 export=\d+ perItem=\d+ avg: export=\d+ export\.tag=\d+ export\.prep=\d+ export\.add=\d+ export\.duplicate=\d+ export\.activate=\d+ export\.fit=\d+ export\.png=\d+ export\.clear=\d+ export\.close=\d+ export\.reactivate=\d+$/);
+  const line = withT.logs.find((m) => /^PERF item=1 /.test(m));
+  assert.match(line, /^PERF item=1 mode=warm total=\d+ export=\d+ export\.tag=\d+ .* export\.clear=\d+ send=\d+ wait=\d+ agent=9000 agent\.load=1200 agent\.upload=300 agent\.sizecheck=40 agent\.vectorize=6000 agent\.download=500 poll=\d+ place=\d+ resultpage=\/->\/images\/x$/);
+  const sum = withT.logs.find((m) => /^PERF batch-summary /.test(m));
+  assert.match(sum, /^PERF batch-summary items=2 ok=2 failed=0 skipped=0 workers=2 wall=\d+ avg: .*agent\.vectorize=6000.* slowest=agent\.vectorize:6000$/);
+  // Absent fields: an older host (no exportSteps) and an older one-shot agent (no timings).
+  const oldHost = host([item(1, 20, 10, 10)]);
+  const realPrepare = oldHost.VB.prepareBatch;
+  oldHost.VB.prepareBatch = (n) => { const r = JSON.parse(realPrepare(n)); r.items.forEach((it) => delete it.exportSteps); return JSON.stringify(r); };
+  const without = panel(oldHost);
   run(without);
-  assert.match(without.logs.find((m) => /^Item 1 timings:/.test(m)), /^Item 1 timings: place \d+ ms$/);
+  assert.match(without.logs.find((m) => /^PERF batch-start /.test(m)), /^PERF batch-start items=1 workers=1 export=\d+ perItem=\d+$/);
+  assert.match(without.logs.find((m) => /^PERF item=1 /.test(m)), /^PERF item=1 mode=oneshot total=\d+ send=\d+ poll=\d+ place=\d+$/);
+  assert.match(without.logs.find((m) => /^PERF batch-summary /.test(m)), /^PERF batch-summary items=1 ok=1 failed=0 skipped=0 workers=1 wall=\d+ avg: send=\d+ poll=\d+ place=\d+ slowest=\w+:\d+$/);
   assert.equal(summary(without).success, true);
-  assert.match(without.logs.find((m) => /^Batch start:/.test(m)), /export \d+ ms \(\d+ ms per item\)/);
-  console.log('ok timings are logged when present and optional when absent');
+  console.log('ok PERF lines: export steps, item split and batch summary; absent fields are left out');
+}
+
+{
+  // Fix 2: one hidden temp document per batch. Created once, emptied before every duplicate,
+  // closed once at the end; the user's document stays active and nothing is left open.
+  const sel = [item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)];
+  const h = host(sel);
+  const r = JSON.parse(h.VB.prepareBatch(1700));
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.pngPaths.length, 3);
+  assert.deepEqual([h.stats.adds, h.stats.closes], [1, 1], 'one documents.add and one close per batch');
+  assert.deepEqual(h.stats.itemsBeforeDuplicate, [0, 0, 0], 'the temp document is empty before each duplicate');
+  assert.deepEqual([h.app.documents.length, h.app.activeDocument], [1, h.doc], 'nothing left open; the user document is active');
+  assert.equal(h.stats.userActivations, 1, 'the user document is activated once, at the end, not per item');
+  assert.deepEqual(r.items.map((it) => typeof it.exportSteps.reactivateMs), ['undefined', 'undefined', 'number'], 'reactivate on the last item only');
+
+  // Error path: the export fails on item 2. Same code and index as before, and the temp doc is closed.
+  const h2 = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  let calls = 0;
+  const realExport = h2.VB.exportPng;
+  h2.VB.exportPng = (d, f, fit) => (++calls === 2 ? 'PNG missing' : realExport(d, f, fit));
+  const bad = JSON.parse(h2.VB.prepareBatch(1700));
+  assert.deepEqual([bad.ok, bad.error, bad.failedIndex], [false, 'exportFailed', 1]);
+  assert.deepEqual([h2.stats.adds, h2.stats.closes, h2.app.documents.length, h2.app.activeDocument === h2.doc], [1, 1, 1, true]);
+  assert.equal(h2.stats.userActivations, 1);
+
+  // A copy that will not go away: the next item gets a fresh temp document, never a dirty one.
+  const h3 = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  h3.stats.keepCopies = true;
+  const dirty = JSON.parse(h3.VB.prepareBatch(1700));
+  assert.equal(dirty.ok, true);
+  assert.deepEqual(h3.stats.itemsBeforeDuplicate, [0, 0]);
+  assert.deepEqual([h3.stats.adds, h3.stats.closes, h3.app.documents.length], [2, 2, 1]);
+  console.log('ok one temp document per batch: emptied before each item, closed on success and on error');
+}
+
+{
+  // The real core.jsx exportPng counts exportFile calls: 1 normally, 2 after the focus retry.
+  const src = fs.readFileSync(path.join(root, 'host/core.jsx'), 'utf8');
+  const fn = src.slice(src.indexOf('VB.exportPng = function'), src.indexOf('/* List recent SVG files'));
+  for (const [failFirst, writes] of [[false, 1], [true, 2]]) {
+    let calls = 0;
+    const file = { exists: false, length: 0, remove() {} };
+    const doc = { exportFile() { calls++; if (!(failFirst && calls === 1)) { file.exists = true; file.length = 100; } } };
+    const VB = { PNG_MAX_SCALE: 776, MAX_INPUT_BYTES: 1e9, log() {}, fitPixels() {} };
+    const ctx = { VB, app: { activeDocument: doc }, ExportOptionsPNG24: function () {}, ExportType: { PNG24: 1 }, Math, $: { sleep() {} } };
+    vm.runInNewContext(fn, ctx);
+    const fit = { scale: 100, resolution: 72 };
+    assert.equal(VB.exportPng(doc, file, fit), '');
+    assert.equal(fit.writes, writes);
+  }
+  console.log('ok exportPng reports how many exportFile calls a PNG took');
 }
 
 {
@@ -433,8 +519,17 @@ for (const warm of [false, true]) {
   const { EventEmitter } = require('node:events');
   const { runJob, downloadHandler, DOWNLOAD_PATTERN } = require(path.join(root, 'agent/vectorizer/job.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-download-'));
-  const png = path.join(temp, 'in.png');
-  fs.writeFileSync(png, 'png');
+  // A PNG header (signature + IHDR) is all the agent reads before upload.
+  const pngHeader = (w, h) => {
+    const b = Buffer.alloc(33);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
+    b.writeUInt32BE(13, 8); b.write('IHDR', 12, 'ascii'); b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20);
+    return b;
+  };
+  const writePng = (name, bytes) => { const f = path.join(temp, name); fs.writeFileSync(f, bytes); return f; };
+  const png = writePng('in.png', pngHeader(1700, 1236)); // a typical batch PNG, 2.1 MP
+  const bigPng = writePng('big.png', pngHeader(2000, 2000)); // 4 MP, above the site's limit
+  const badPng = writePng('bad.png', 'not a png');
   const DOWNLOAD = 'https://vectorizer.ai/images/abc123/download?format=svg';
   const paused = (code, headers, extra) => Object.assign({ requestId: 'r1', resourceType: 'Document', request: { url: DOWNLOAD }, responseStatusCode: code, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) }, extra);
 
@@ -448,15 +543,33 @@ for (const warm of [false, true]) {
     const gotos = [];
     const page = {
       target: () => ({ createCDPSession: async () => client }),
-      on() {}, removeListener() {}, removeAllListeners() {}, screenshot: async () => {},
+      on() {}, removeListener() {}, removeAllListeners() {},
+      screenshot: async ({ path: shot }) => { client.calls.push('screenshot'); fs.writeFileSync(shot, 'png'); },
       goto: async (u) => { gotos.push(u); url = u.replace('https://vectorizer.ai', host); }, url: () => url,
-      waitForSelector: async () => {}, $: async () => ({ uploadFile: async () => {} }),
-      // The progress wait resolves; the login watcher only fires if the page really moved.
-      // uploadOutcome: the site shows its size dialog only when opts.dialog is set.
-      waitForFunction: (fn) => String(fn).includes('megapixel') ? Promise.resolve({ jsonValue: async () => opts.dialog ? 'dialog' : 'busy' })
-        : String(fn).includes('App-Progress-Dialog') ? Promise.resolve() : new Promise(() => {}),
+      waitForSelector: async () => {},
+      // Like the site: an accepted upload moves the page to /images/<id>/edit (opts.ackDelay later, or never).
+      $: async () => ({ uploadFile: async () => {
+        if (opts.ackDelay === null) return;
+        setTimeout(() => { url = host + '/images/abc123/edit'; client.calls.push('ack'); }, opts.ackDelay || 0);
+      } }),
+      // The login watcher only fires if the page really moved.
+      waitForFunction: () => new Promise(() => {}),
+      isClosed: () => !!opts.closed,
       evaluate: async (fn) => {
         const src = String(fn);
+        if (src.includes('processamento')) return opts.progress ? opts.progress(Date.now() - t0) : null; // PROGRESS_PROBE
+        if (src.includes("'<' + tag")) return '<div class="Modal"><span>Processamento</span><div class="Bar"><div style="width:1%"></div></div></div>'; // MODAL_HTML_PROBE
+        if (src.includes('App-ProgressLightbox') && !src.includes('progressLightbox')) { // RESULT_PROBE
+          client.calls.push('probe');
+          if (opts.closeDuringVectorize) {
+            if (opts.cancelOnClose) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 })); // Stop, then Chrome closes
+            opts.closed = true; throw new Error('Protocol error (Runtime.callFunctionOn): Target closed');
+          }
+          if (opts.notReadyFor && Date.now() - t0 < opts.notReadyFor) return { ready: false };
+          if (opts.closeAfterReady) opts.closed = true; // the page goes away right after the result
+          return { ready: true };
+        }
+        if (src.includes('progressLightbox')) return { path: new URL(url).pathname, progressDialog: 'visible', dialogs: [] }; // SLOW_STATE_PROBE
         if (src.includes('megapixel')) { client.calls.push('acceptSizeDialog'); return !!opts.dialog; }
         if (src.includes('TASK ERROR')) return false;
         if (src.includes('applyWritesInPage')) {
@@ -473,7 +586,10 @@ for (const warm of [false, true]) {
     };
     const statusPath = path.join(temp, 'agent-status-' + Math.random().toString(36).slice(2) + '.json');
     const outDir = path.join(temp, 'out-' + Math.random().toString(36).slice(2));
-    return runJob({ png, out: outDir, profile: temp, statusPath, work: path.join(temp, 'none'), browser: {}, page, exportOptions: opts.exportOptions })
+    if (opts.cancelledBefore) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 }));
+    const t0 = Date.now();
+    return runJob({ png: opts.png || png, out: outDir, profile: temp, statusPath, work: path.join(temp, 'none'), browser: {}, page,
+      exportOptions: opts.exportOptions, debug: opts.debug, slowDiagMs: opts.slowDiagMs, stallMs: opts.stallMs })
       .then(result => ({ result, calls: client.calls, gotos, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')), svgs: fs.readdirSync(outDir).filter((n) => n.endsWith('.svg')) }));
   }
 
@@ -500,19 +616,27 @@ for (const warm of [false, true]) {
     assert(good.calls.includes('Fetch.fulfillRequest'));
     console.log('ok download 200 SVG is written and the run is done');
 
-    // T7: no size dialog. The run goes on as soon as the site is processing: no blind 3 s poll.
-    const t0 = Date.now();
+    // T7 / fix 1: a PNG at or below the site's 3 MP limit gets no size dialog, so no wait at all.
     const quick = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false });
     assert.equal(quick.result.state, 'done', JSON.stringify(quick.result));
-    assert(!quick.calls.includes('acceptSizeDialog'), 'no dialog lookups when the site is already processing');
-    assert(Date.now() - t0 < 1500, 'no fixed size-dialog wait: ' + (Date.now() - t0) + ' ms');
+    assert(!quick.calls.includes('acceptSizeDialog'), 'no dialog lookups for a 2.1 MP PNG');
+    assert(quick.status.timings.dialogMs < 50, 'sizecheck ' + quick.status.timings.dialogMs + ' ms');
+    assert.equal(quick.status.timings.dialogSkipped, true);
+    assert.equal(quick.status.oneShot, true, 'a run without Warm Chrome marks its status oneShot');
+    assert.equal(quick.status.viaDaemon, false);
     for (const k of ['launchMs', 'loadMs', 'uploadMs', 'dialogMs', 'vectorizeMs', 'resultMs', 'downloadPageMs', 'exportOptionsMs', 'downloadMs']) {
       assert.equal(typeof quick.status.timings[k], 'number', 'timings.' + k);
     }
-    assert.equal(quick.status.resultGoto, '/ -> /images/abc123', 'paths only, no host, query or token');
-    const shown = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { dialog: true });
-    assert.equal(shown.result.state, 'done');
-    assert.deepEqual(shown.calls.filter((c) => c === 'acceptSizeDialog'), ['acceptSizeDialog'], 'a shown dialog is accepted once');
+    assert.equal(quick.status.resultGoto, '/images/abc123/edit -> /images/abc123', 'paths only, no host, query or token');
+    // Above 3 MP, and for a header that cannot be read, the dialog path still runs and accepts it.
+    for (const [label, file] of [['4 MP PNG', bigPng], ['unreadable header', badPng]]) {
+      const shown = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { dialog: true, png: file });
+      assert.equal(shown.result.state, 'done', label);
+      assert.deepEqual(shown.calls.filter((c) => c === 'acceptSizeDialog'), ['acceptSizeDialog'], label + ': the dialog is accepted once');
+      assert.equal(shown.status.timings.dialogSkipped, undefined, label);
+    }
+    const { pngPixels } = require(path.join(root, 'agent/vectorizer/job.js'));
+    assert.deepEqual([pngPixels(png), pngPixels(bigPng), pngPixels(badPng), pngPixels(path.join(temp, 'missing.png'))], [1700 * 1236, 4000000, 0, 0]);
     // R4b: Stop marks the status 'cancelled' mid-run: the job stops there and never overwrites it.
     const stopped = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { cancelAtResult: true });
     assert.equal(stopped.result.state, 'cancelled');
@@ -528,7 +652,62 @@ for (const warm of [false, true]) {
     assert.deepEqual(lateStop.svgs, [], 'no SVG written after the Stop');
     assert(!lateStop.calls.includes('Fetch.fulfillRequest'), 'the download was never captured');
     console.log('ok R4b: a job that sees cancelled stops writing and never overwrites it, even during export options');
-    console.log('ok T7: no size dialog means no wait; a shown dialog is still accepted; the done status carries timings');
+    // Hang fix: the result is watched only after the site took the upload (URL -> /images/<id>/edit).
+    const late = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { ackDelay: 400 });
+    assert.equal(late.result.state, 'done');
+    assert(late.calls.indexOf('ack') >= 0 && late.calls.indexOf('ack') < late.calls.indexOf('probe'), 'no result probe before the upload ack: ' + late.calls.join(','));
+    assert.equal(late.status.timings.uploadAck, true);
+    const noAck = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { ackDelay: null });
+    assert.equal(noAck.result.state, 'done', 'no ack within 3 s: the run still goes on');
+    assert.equal(noAck.status.timings.uploadAck, false);
+    console.log('ok the vectorize wait starts after the upload ack (capped at 3 s)');
+
+    // A closed page or browser never reports 'result': error, or quiet when Stop wrote 'cancelled'.
+    const closed = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { closeDuringVectorize: true });
+    assert.equal(closed.result.state, 'error');
+    assert.equal(closed.status.state, 'error');
+    assert.match(closed.status.message, /page closed before the result/);
+    assert(!closed.calls.includes('Fetch.enable'));
+    const stoppedClosed = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { closeDuringVectorize: true, cancelOnClose: true });
+    assert.equal(stoppedClosed.result.state, 'cancelled');
+    assert.deepEqual([stoppedClosed.status.state, stoppedClosed.status.time], ['cancelled', 1], 'the Stop marker is not overwritten');
+    console.log('ok a closed page ends as error (or quiet after Stop), never as result');
+
+    // A slow vectorize saves one screenshot and one page-state file (paths only) per job.
+    const dbg = path.join(temp, 'dbg');
+    const slow = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { debug: dbg, slowDiagMs: 100, notReadyFor: 900 });
+    assert.equal(slow.result.state, 'done');
+    assert.equal(slow.calls.filter((c) => c === 'screenshot').length, 1, 'one screenshot per job');
+    const saved = fs.readdirSync(dbg).filter((n) => n.startsWith('slow-vectorize-')).sort();
+    assert.deepEqual(saved.map((n) => n.split('.').pop()), ['html', 'png', 'txt'], saved.join(','));
+    assert.match(fs.readFileSync(path.join(dbg, saved[0]), 'utf8'), /^<div class="Modal">/);
+    const state = JSON.parse(fs.readFileSync(path.join(dbg, saved[2]), 'utf8'));
+    assert.equal(state.url, '/images/abc123/edit'); assert.equal(state.progressDialog, 'visible'); assert(state.elapsedMs >= 100);
+    console.log('ok a slow vectorize saves one screenshot, the page state and the modal structure to agent-debug');
+
+    // Stall detection: the site's own progress stuck at 1% ends the item with a clear error.
+    const stuck = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined,
+      { notReadyFor: 60000, stallMs: 2500, slowDiagMs: 60000, debug: path.join(temp, 'dbg-stall'), progress: () => ({ value: 0.01, how: 'width' }) });
+    assert.equal(stuck.result.state, 'error');
+    assert.equal(stuck.status.message, 'vectorizer.ai is not processing your image (stuck at 1%). Try again later.');
+    assert.equal(stuck.calls.filter((c) => c === 'screenshot').length, 1, 'the stall is captured once');
+    assert(!stuck.calls.includes('Fetch.enable'));
+    // Slow but moving progress, and progress that cannot be read, are never called a stall.
+    const moving = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined,
+      { notReadyFor: 6000, stallMs: 2500, slowDiagMs: 60000, progress: (ms) => ({ value: Math.min(1, ms / 7000), how: 'width' }) });
+    assert.equal(moving.result.state, 'done', JSON.stringify(moving.result));
+    const unreadable = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined,
+      { notReadyFor: 5000, stallMs: 2500, slowDiagMs: 60000 });
+    assert.equal(unreadable.result.state, 'done', JSON.stringify(unreadable.result));
+    console.log('ok a stalled site progress ends as a clear error; moving or unreadable progress never does');
+
+    // A page that closes right after the result is ready never reports 'result'.
+    const lateClose = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined, { closeAfterReady: true });
+    assert.equal(lateClose.result.state, 'error');
+    assert.match(lateClose.status.message, /page closed before the result/);
+    console.log('ok a page closed just before the result step ends as error, not result');
+
+    console.log('ok T7: a PNG within 3 MP skips the size dialog; above it or unreadable, the dialog is still accepted');
 
     // CDP urlPattern: * matches any run of characters, ? one character.
     const glob = (pattern, url) => new RegExp('^' + pattern.split('*').map(part => part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\?/g, '.')).join('.*') + '$').test(url);

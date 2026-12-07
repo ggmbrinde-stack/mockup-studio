@@ -108,7 +108,10 @@ export function useVectorizer() {
       actions.setDetail(elapsed ? ("⏱ " + actions.fmtElapsed(elapsed) + " · " + actions.t("statusCancelled")) : actions.t("statusCancelled"));
     }
     if (wasRunning && !ownedSignIn) {
-      evalJsx("VB.agentStopAll ? VB.agentStopAll() : VB.agentStop()", (out: string) => {
+      // Stop only this batch's runs; leftovers of earlier batches are never touched.
+      const paths = b && Array.isArray(b.jobs) ? b.jobs.map((j: any) => j.statusPath).filter(Boolean) : null;
+      const scope = paths ? JSON.stringify(encodeURIComponent(JSON.stringify(paths))) : "";
+      evalJsx(`VB.agentStopAll ? VB.agentStopAll(${scope}) : VB.agentStop()`, (out: string) => {
         if (!wasVectorizing) return;
         const failed = String(out || "").indexOf("ok") !== 0;
         evalJsx("VB.daemonStatus()", (daemon: string) => {

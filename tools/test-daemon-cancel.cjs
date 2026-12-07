@@ -231,7 +231,7 @@ async function main() {
     const VB2 = {
       agentPaths: () => ({ work:'/fixture', profile:'/fixture/profile', status:'/fixture/agent-status.json' }),
       _isSafeStatusPath: () => true, readTextFile: p => files[p] || '',
-      fromJSON: JSON.parse, log() {}, _statusKey: () => 'fixture',
+      fromJSON: JSON.parse, toJSON: JSON.stringify, log() {}, _statusKey: () => 'fixture',
       agentStart: mode => { stops.push(mode); return 'started'; },
       _psLaunch: () => { throw Error('must not kill daemon PID'); },
     };
@@ -240,7 +240,7 @@ async function main() {
       constructor(p) { this.path = p; this.exists = true; }
       getFiles(filter) { return Object.keys(files).map(p => ({ name: p.split('/').pop(), fsName: p })).filter(filter); }
     }
-    vm.runInNewContext(stopAll, { VB: VB2, File: File2, Folder: Folder2, Date, Number, parseInt, String });
+    vm.runInNewContext(stopAll, { VB: VB2, File: File2, Folder: Folder2, Date, Number, parseInt, String, decodeURIComponent });
     assert.equal(VB2.agentStopAll(), 'ok');
     assert.deepEqual(stops, ['daemon-stop'], 'one daemon-stop per Stop: ' + stops.join(','));
     for (const i of [0, 1, 2]) assert.equal(JSON.parse(files['/fixture/agent-status-9-' + i + '.json']).state, 'cancelled', 'item ' + i);
@@ -250,6 +250,72 @@ async function main() {
     assert.equal(VB2.agentStop('/fixture/agent-status-9-0.json'), 'ok');
     assert.deepEqual(stops, ['daemon-stop', 'daemon-stop']);
     console.log('ok R4a: one Stop launches daemon-stop once and cancels every active item');
+  }
+
+  {
+    // Stop fix (A+B+C): leftovers without a positive owner are never killed, a scoped Stop touches
+    // only the batch's own files, and a one-shot run is ended by command line, never by a stored pid.
+    const stopAll = hostSource.slice(hostSource.indexOf('VB._agentStopPath = function'), hostSource.indexOf('/* --- Safe updater bridge'));
+    const now = Date.now();
+    const files = {};
+    const reset = () => {
+      for (const k of Object.keys(files)) delete files[k];
+      Object.assign(files, {
+        '/fixture/agent-daemon.json': JSON.stringify({ time: now, pid: 4321, port: 12345, token: 'fixture' }),
+        // 16:50-style leftovers: a 'result' with no marker and the pid of a daemon that is gone,
+        // and a viaDaemon status from that earlier daemon.
+        '/fixture/agent-status-1-0.json': JSON.stringify({ state: 'result', time: now, pid: 31980 }),
+        '/fixture/agent-status-1-1.json': JSON.stringify({ state: 'vectorizing', time: now, pid: 31980, viaDaemon: true }),
+        // The current batch.
+        '/fixture/agent-status-2-0.json': JSON.stringify({ state: 'vectorizing', time: now, pid: 4321, viaDaemon: true }),
+        '/fixture/agent-status-2-1.json': JSON.stringify({ state: 'vectorizing', time: now, pid: 999, oneShot: true }),
+      });
+    };
+    const stops = [], launches = [];
+    const VB3 = {
+      agentPaths: () => ({ work: '/fixture', profile: '/fixture/profile', status: '/fixture/agent-status.json' }),
+      _isSafeStatusPath: (p, sp) => String(sp).indexOf('/fixture/agent-status') === 0, readTextFile: p => files[p] || '',
+      fromJSON: JSON.parse, toJSON: JSON.stringify, log() {}, _statusKey: sp => String(sp).split('/').pop(),
+      agentStart: mode => { stops.push(mode); return 'started'; },
+      _psLaunch: (p, key, body) => { launches.push({ key, body }); return 'ok'; },
+    };
+    class File3 { constructor(p) { this.path = p; } open() { return true; } write(s) { files[this.path] = s; } close() { } }
+    class Folder3 {
+      constructor(p) { this.exists = true; }
+      getFiles(filter) { return Object.keys(files).map(p => ({ name: p.split('/').pop(), fsName: p })).filter(filter); }
+    }
+    vm.runInNewContext(stopAll, { VB: VB3, File: File3, Folder: Folder3, Date, Number, parseInt, String, decodeURIComponent });
+    const state = (k) => JSON.parse(files['/fixture/agent-status-' + k + '.json']).state;
+
+    // (1) Unmarked or earlier-daemon leftovers: cancelled, no process touched, no daemon-stop.
+    reset();
+    delete files['/fixture/agent-status-2-0.json']; delete files['/fixture/agent-status-2-1.json'];
+    // A sign-in window's status (it has its own cancel): Stop's folder walk never touches it.
+    files['/fixture/agent-status-signin-abc.json'] = JSON.stringify({ state: 'loginOpen', time: now, pid: 16460, browserPid: 16461 });
+    assert.equal(VB3.agentStopAll(), 'ok');
+    assert.deepEqual([stops, launches], [[], []], 'no kill and no daemon-stop for leftovers or sign-in');
+    assert.deepEqual([state('1-0'), state('1-1'), state('signin-abc')], ['cancelled', 'cancelled', 'loginOpen']);
+
+    // (2) A scoped Stop touches only the listed files of the current batch.
+    reset(); stops.length = 0; launches.length = 0;
+    const scope = encodeURIComponent(JSON.stringify(['/fixture/agent-status-2-0.json', '/fixture/agent-status-2-1.json', 'C:/elsewhere/agent-status-9-9.json']));
+    assert.equal(VB3.agentStopAll(scope), 'ok');
+    assert.deepEqual(stops, ['daemon-stop'], 'one daemon-stop for the current daemon-served item');
+    assert.deepEqual([state('2-0'), state('2-1')], ['cancelled', 'cancelled']);
+    assert.deepEqual([state('1-0'), state('1-1')], ['result', 'vectorizing'], 'files outside the list are untouched');
+
+    // (3) The one-shot item is ended by command line (run.js + its status path), never by its stored pid.
+    assert.equal(launches.length, 1);
+    const body = launches[0].body;
+    assert(/run\.js/.test(body) && body.indexOf("'/fixture/agent-status-2-1.json'") >= 0, body);
+    assert(body.indexOf('/PID $_.ProcessId /T /F') >= 0, 'tree kill of the matched process');
+    assert(!/\/PID\s+\d/.test(body), 'never a pid from the status file: ' + body);
+
+    // An empty list (a batch with nothing started) stops nothing.
+    reset(); stops.length = 0; launches.length = 0;
+    assert.equal(VB3.agentStopAll(encodeURIComponent('[]')), 'ok');
+    assert.deepEqual([stops, launches, state('2-0')], [[], [], 'vectorizing']);
+    console.log('ok Stop: leftovers are never killed, scope is the current batch, one-shot runs end by command line');
   }
 
   const daemon = cp.spawn(process.execPath, [childSource, record, profile], { stdio: 'ignore' });

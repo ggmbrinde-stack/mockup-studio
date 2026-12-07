@@ -13,7 +13,9 @@ const http = require('http');
 const cp = require('child_process');
 const { isStale } = require('./daemon/fingerprint');
 // Every write here is for this job's status file: never overwrite a Stop's 'cancelled'.
-const { writeJobStatus: writeStatus } = require('./lib');
+// oneShot: written by this run.js process, which Stop may end (matched by its command line).
+const { writeJobStatus } = require('./lib');
+const writeStatus = (statusPath, payload) => writeJobStatus(statusPath, Object.assign({ oneShot: true }, payload));
 
 function parseArgs(argv) {
   const out = {};

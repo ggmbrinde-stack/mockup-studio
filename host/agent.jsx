@@ -385,8 +385,13 @@ VB.agentStatus = function (statusPath) {
   } catch (e) { return ""; }
 };
 
-/* once: optional {daemonStop:false}; agentStopAll shares one so a Stop launches daemon-stop once. */
-VB._agentStopPath = function (statusPath, once) {
+/* Stops one run by its status file. once: optional {daemonStop:false}, shared by agentStopAll so a
+   Stop launches daemon-stop once. maxAgeMs: ignore statuses older than this (default 30 min).
+   Ownership is positive only: a status marked viaDaemon by the current daemon gets a daemon-stop;
+   one marked oneShot gets its run.js process tree ended, found by command line (status path), never
+   by a pid read from the file. Anything else (unmarked, or written by an earlier daemon) is a
+   leftover: it is marked cancelled and no process is touched. Never taskkill a daemon pid. */
+VB._agentStopPath = function (statusPath, once, maxAgeMs) {
   try {
     var p = VB.agentPaths();
     var sp = statusPath;
@@ -397,16 +402,28 @@ VB._agentStopPath = function (statusPath, once) {
     if (!status) return "ok";
     var finished = status.state === "done" || status.state === "error" || status.state === "loginClosed" || status.state === "cancelled";
     var age = new Date().getTime() - Number(status.time || 0);
-    if (finished || !(age >= 0 && age < 30 * 60 * 1000)) return "ok";
+    var maxAge = maxAgeMs > 0 ? maxAgeMs : 30 * 60 * 1000;
+    if (finished || !(age >= 0 && age < maxAge)) return "ok";
 
-    var pids = []; var agentPid = parseInt(status.pid, 10); var browserPid = parseInt(status.browserPid, 10);
-    if (agentPid > 0) pids.push(agentPid);
-    if (browserPid > 0 && browserPid !== agentPid) pids.push(browserPid);
+    var markCancelled = function (message) {
+      try {
+        var sf = new File(sp); sf.encoding = "UTF-8";
+        if (sf.open("w")) { sf.write('{"time":' + (new Date().getTime()) + ',"state":"cancelled"' + (message ? ',"message":' + VB.toJSON(String(message)) : '') + '}'); sf.close(); }
+      } catch (eC) { }
+    };
+    var key = VB._statusKey(sp);
+    var agentPid = parseInt(status.pid, 10); var browserPid = parseInt(status.browserPid, 10);
 
     var daemonPid = 0;
     try { var di2 = VB.readTextFile(p.work + "/agent-daemon.json"); if (di2) { var ds2 = VB.fromJSON(di2); daemonPid = ds2 ? parseInt(ds2.pid, 10) : 0; } } catch (eDp) { daemonPid = 0; }
-    if (status.daemon === true || status.viaDaemon === true || (pids.length > 0 && daemonPid > 0 && (agentPid === daemonPid || browserPid === daemonPid))) {
+    if (status.daemon === true || status.viaDaemon === true || (daemonPid > 0 && (agentPid === daemonPid || browserPid === daemonPid))) {
       if (daemonPid > 0) {
+        if (agentPid > 0 && agentPid !== daemonPid) {
+          // Served by an earlier Warm Chrome that is gone: a leftover, not this daemon's run.
+          markCancelled("Cancelled (left over from an earlier Warm Chrome).");
+          VB.log("agentStop: leftover from an earlier Warm Chrome, nothing to stop key=" + key);
+          return "ok";
+        }
         if (!once || !once.daemonStop) {
           var stopStarted = VB.agentStart("daemon-stop", "");
           if (stopStarted !== "started") return stopStarted;
@@ -423,30 +440,35 @@ VB._agentStopPath = function (statusPath, once) {
         }
         return "error: warm Chrome record was missing; wait until its profile is free before retrying.";
       }
-      try { var sfD = new File(sp); sfD.encoding = "UTF-8"; if (sfD.open("w")) { sfD.write('{"time":' + (new Date().getTime()) + ',"state":"cancelled","message":"Cancelled (warm daemon stop requested)."}'); sfD.close(); } } catch (eCd) {}
+      markCancelled("Cancelled (warm daemon stop requested).");
       VB.log("agentStop: cancelled daemon-served run (waiting for verified daemon stop)");
       return "ok";
     }
-    var key = VB._statusKey(sp);
-    if (pids.length > 0) {
-      var killLines = [];
-      for (var i = 0; i < pids.length; i++) killLines.push("& taskkill.exe /PID " + pids[i] + " /T /F 2>&1 | Out-Null");
-      VB._psLaunch(p, "stop-" + key, killLines.join("\r\n"));
-      try { var sf = new File(sp); sf.encoding = "UTF-8"; if (sf.open("w")) { sf.write('{"time":' + (new Date().getTime()) + ',"state":"cancelled"}'); sf.close(); } } catch (eC) {}
-      VB.log("agentStop: taskkill /PID " + pids.join(" /PID") + " key=" + key);
+    var statusNeedle = String(sp).replace(/\\/g, "/").toLowerCase();
+    if (status.oneShot === true) {
+      // The run.js started for this status file, matched by its command line at stop time; /T
+      // takes its own Chrome with it (a plain Stop-Process would leave that Chrome on the profile).
+      var oneShotBody = "$statusNeedle = '" + statusNeedle.replace(/'/g, "''") + "'\r\n" +
+        "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $cl = ([string]$_.CommandLine).Replace('\\','/').ToLower(); ($cl -like '*run.js*') -and ($cl -like ('*' + $statusNeedle + '*')) } | ForEach-Object { & taskkill.exe /PID $_.ProcessId /T /F 2>&1 | Out-Null }";
+      VB._psLaunch(p, "stop-" + key, oneShotBody);
+      markCancelled("");
+      VB.log("agentStop: ended the one-shot run.js for key=" + key + " (matched by command line)");
       return "ok";
     }
     if (status.state === "starting" || status.state === "launching") {
       var profileNeedle = String(p.profile).replace(/\\/g, "/").toLowerCase();
-      var statusNeedle = String(sp).replace(/\\/g, "/").toLowerCase();
       var psBody = "$profileNeedle = '" + profileNeedle.replace(/'/g, "''") + "'\r\n" +
         "$statusNeedle = '" + statusNeedle.replace(/'/g, "''") + "'\r\n" +
         "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $c = [string]$_.CommandLine; $cl = $c.ToLower(); ($cl -like '*agent*run.js*' -or $cl -like '*agent/run.js*') -and ($cl -like ('*' + $profileNeedle + '*') -or $cl -like ('*' + $statusNeedle + '*')) } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }";
       if (VB._psLaunch(p, "stop-" + key, psBody) === "ok") {
         VB.log("agentStop: targeted kill for early starting state key=" + key);
       }
-      try { var sf2 = new File(sp); sf2.encoding = "UTF-8"; if (sf2.open("w")) { sf2.write('{"time":' + (new Date().getTime()) + ',"state":"cancelled"}'); sf2.close(); } } catch (eC2) {}
+      markCancelled("");
+      return "ok";
     }
+    // No ownership marker (an older agent, or a leftover such as a 'result' from a closed page).
+    markCancelled("Cancelled (no running owner).");
+    VB.log("agentStop: no ownership marker, nothing stopped key=" + key);
     return "ok";
   } catch (e) { VB.log("agentStop error: " + e); return "error: " + e; }
 };
@@ -454,17 +476,30 @@ VB._agentStopPath = function (statusPath, once) {
 /* Stop a specific run (statusPath) or default run. Also kills daemon-served runs cleanly. */
 VB.agentStop = function (statusPath) { return VB._agentStopPath(statusPath); };
 
-/* Stop all active Vectorizer runs for this work dir (bounded parallel batch cancel). */
-VB.agentStopAll = function () {
+/* Stop the current batch: pathList is encodeURIComponent(JSON array of its status paths), sent by
+   the panel. Without a list (an older panel, a single run) only statuses from the last 10 minutes
+   are considered; leftovers from an earlier Warm Chrome are skipped either way (see above). */
+VB.agentStopAll = function (pathList) {
   try {
     var p = VB.agentPaths();
+    var once = { daemonStop: false };
+    if (pathList) {
+      var paths = null;
+      try { paths = VB.fromJSON(decodeURIComponent(String(pathList))); } catch (eL) { paths = null; }
+      if (paths && typeof paths.length === "number") {
+        for (var j = 0; j < paths.length; j++) {
+          var one = paths[j] ? String(paths[j]) : "";
+          if (one && VB._isSafeStatusPath(p, one)) { try { VB._agentStopPath(one, once); } catch (e2) {} }
+        }
+        return "ok";
+      }
+    }
     var f = new Folder(p.work);
     if (f.exists) {
-      var files = f.getFiles(function (x) { try { return /agent-status.*\.json$/i.test(x.name); } catch (e) { return false; } });
-      var once = { daemonStop: false };
-      for (var i = 0; i < files.length; i++) { try { VB._agentStopPath(files[i].fsName, once); } catch (e1) {} }
-    } else { VB._agentStopPath(p.status); }
-    // best-effort: also stop warm daemon only if caller explicitly wants full stop? keep it; daemon-stop is cheap if not running.
+      // Sign-in runs have their own cancel (signin-cancel-<id>); Stop never touches them.
+      var files = f.getFiles(function (x) { try { return /agent-status.*\.json$/i.test(x.name) && !/^agent-status-signin-/i.test(x.name); } catch (e) { return false; } });
+      for (var i = 0; i < files.length; i++) { try { VB._agentStopPath(files[i].fsName, once, 10 * 60 * 1000); } catch (e1) {} }
+    } else { VB._agentStopPath(p.status, once, 10 * 60 * 1000); }
     return "ok";
   } catch (e) { VB.log("agentStopAll error: " + e); return VB._agentStopPath(""); }
 };
