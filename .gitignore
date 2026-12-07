@@ -31,3 +31,6 @@ desktop.ini
 # .claude/settings.json, .claude/agents/ and .claude/skills/ are shared and committed.
 .claude/settings.local.json
 .claude/worktrees/
+
+# Role handoffs (Claude Code sessions); written by /handoff role.
+/coordination/

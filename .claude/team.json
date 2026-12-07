@@ -1,0 +1,23 @@
+{
+  "project": "Mockup Studio",
+  "titlePrefix": "Mockup Studio · ",
+  "renewAfterCompactions": 3,
+  "areas": [
+    "Global",
+    "Coding",
+    "Maintenance",
+    "Tickets and Docs"
+  ],
+  "roles": [
+    { "role": "Boss", "area": "Global", "model": "opus", "effort": "high", "file": null, "session": "standing" },
+    { "role": "Command Center", "area": "Global", "model": "opus", "effort": "medium", "file": null, "session": "standing" },
+    { "role": "Coding", "area": "Coding", "model": "sonnet", "effort": "medium", "file": ".claude/agents/coder.md", "session": "standing" },
+    { "role": "Complex Coding", "area": "Coding", "model": "opus", "effort": "high", "file": ".claude/agents/coder.md", "session": "standing" },
+    { "role": "Installer", "area": "Coding", "model": "opus", "effort": "high", "file": ".claude/agents/installer.md", "session": "on demand" },
+    { "role": "REA", "area": "Coding", "model": "opus", "effort": "medium", "file": ".claude/agents/rea.md", "session": "on demand" },
+    { "role": "Reviewer", "area": "Maintenance", "model": "opus", "effort": "medium", "file": ".claude/agents/reviewer.md", "session": "fresh each review" },
+    { "role": "Release", "area": "Maintenance", "model": "opus", "effort": "medium", "file": ".claude/agents/release.md", "session": "release days" },
+    { "role": "Tickets", "area": "Tickets and Docs", "model": "sonnet", "effort": "low", "file": ".claude/agents/tickets.md", "session": "on demand" },
+    { "role": "Documentation", "area": "Tickets and Docs", "model": "sonnet", "effort": "high", "file": ".claude/agents/docs.md", "session": "milestones" }
+  ]
+}

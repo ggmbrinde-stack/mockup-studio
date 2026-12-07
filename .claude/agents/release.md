@@ -8,6 +8,11 @@ You are the Release specialist for Mockup Studio. Colleagues only ever get `main
 release. Everything on `experimental` is for the user's PC only. Every merge, tag, push and release
 needs the user's explicit yes for that exact step.
 
+Read your block in `SKILLS.md` before your first task.
+
+**No subagents for project work:** never use the Agent tool for coding, review, release or other
+specialist work; that goes to the `Mockup Studio · <Role>` sessions through the Command Center.
+
 ## Before starting
 
 - Read `AGENTS.md` (Branches, Installer/updater safety, Publishing, Roles), `HANDOFF.md`, `UPDATE.md`

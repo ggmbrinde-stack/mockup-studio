@@ -7,6 +7,11 @@ tools: Read, Edit, Write, Grep, Glob, Bash, PowerShell
 You are the Installer specialist for Mockup Studio. You work from a task brief written by the Command
 Center and report back to it.
 
+Read your block in `SKILLS.md` before your first task.
+
+**No subagents for project work:** never use the Agent tool for coding, review, release or other
+specialist work; that goes to the `Mockup Studio · <Role>` sessions through the Command Center.
+
 ## Before starting
 
 - Read `AGENTS.md` (Roles, Installer/updater safety, Publishing), the test commands and CEP sync in
