@@ -37,6 +37,6 @@ window.VBADMIN = {
     pngLongSide: 1700,
     hideOriginal: false,
     warmDaemon: true,
-    batchWorkers: 2
+    batchWorkers: 3
   }
 };

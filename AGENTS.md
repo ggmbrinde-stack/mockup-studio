@@ -70,7 +70,7 @@ Current release: **3.0.8**. `CSXS/manifest.xml` (bundle and both extensions), `m
 - **SVG import (AI 2026):** `vector-effect="non-scaling-stroke"` breaks `placedItems.add()+embed()`
   (error 129); `place.jsx` uses `groupItems.createFromFile` first, with fallbacks.
 - **Agent/daemon:** the Warm Chrome daemon is one browser on `vectorizer-profile` (exclusive lock) with
-  reusable pages; workers clamped 1-4 (default 1). `/run` acks `202 {accepted,viaDaemon}` when a slot is
+  reusable pages; pool clamped 1-4; a batch ramps 1-3 workers (`lib/batch-workers.ts`). `/run` acks `202 {accepted,viaDaemon}` when a slot is
   free, `503` when saturated; `run.js` polls its per-job status file and falls back to one-shot only when
   the daemon is unreachable. Stop daemon runs through `daemon-ctl stop`; never `taskkill` daemon PIDs or
   delete `agent-daemon.json` after one unanswered `/health` probe (the daemon writes it before Chrome serves).

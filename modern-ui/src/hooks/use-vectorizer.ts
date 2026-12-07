@@ -4,6 +4,7 @@ import { hostBridge, setHostOk, getCS, useHost } from "../hooks/use-host";
 import { effectiveChannel } from "../lib/update-channel";
 import { isFreshUpdateCheck, updateCheckDisplay, updateRunStatus } from "../lib/update-check-display";
 import { recordBugReport } from "../lib/bug-report";
+import { workerCap } from "../lib/batch-workers";
 import { startSignIn, checkSignIn } from "../lib/sign-in-handover";
 
 /* The host scripts are loaded once per panel, whatever React does with its effects. */
@@ -296,7 +297,7 @@ export function useVectorizer() {
 
   const ensureDaemonRunning = useCallback(() => {
     if (!hostBridge.hostOk || !live.current.settings.warmDaemon) return;
-    const want = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
+    const want = workerCap(live.current.settings.batchWorkers);
     evalJsx("VB.daemonStatus()", (text: string) => {
       const r = parseResult(text);
       const running = !!(r && (r.state === "running" || r.state === "ready"));
@@ -317,15 +318,11 @@ export function useVectorizer() {
           }
         });
       }
-      if (running && isFinite(cur) && cur !== want) {
-        actions.log("Restarting warm Chrome for workers " + cur + " -> " + want);
-        evalJsx("VB.agentStart('daemon-stop','')", (r: any) => {
-          if (String(r) === "started") waitForWarmStop(startDaemon);
-          else { recordBugReport("daemon_stop", "stop_failed", live.current.settings, 0, "failed"); actions.log("Warm Chrome stop failed: " + r); }
-        });
-      } else startDaemon();
+      // Another worker count: ctl resizes the running pool, no restart.
+      if (running && isFinite(cur) && cur !== want) actions.log("Warm Chrome workers " + cur + " -> " + want);
+      startDaemon();
     });
-  }, [live, actions, evalJsx, parseResult, refreshDaemonStatus, waitForWarmStop]);
+  }, [live, actions, evalJsx, parseResult, refreshDaemonStatus]);
 
   const stopWarmDaemon = useCallback(() => {
     if (!hostBridge.hostOk) return;

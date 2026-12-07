@@ -196,7 +196,15 @@ const STATUS_TONE: Record<string, string> = {
 
 const POLL_MS_IDLE = 1200;
 const POLL_MS_ACTIVE = 400;
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
+/* Settings saved before SETTINGS_VERSION: v1 gets the perf defaults again; v2 that still holds the
+   old default of 2 batch workers gets the new default 3 (the batch picks its own count up to it). */
+function settingsUpgrade(s: any, perfDefaults: () => Partial<PanelSettings>): Partial<PanelSettings> {
+  const v = parseInt(s && s.settingsVersion, 10) || 1;
+  if (v < 2) return perfDefaults();
+  if (v < 3 && parseInt(s && s.batchWorkers, 10) === 2) return { batchWorkers: 3 };
+  return {};
+}
 const LOG_LIMIT = 200;
 
 const DEFAULT_SHORTCUT: VectorizeShortcut = { ctrl: true, shift: true, alt: false, key: 186, code: "Semicolon", label: "Ctrl+Shift+Ç" };
@@ -258,7 +266,7 @@ export function CoreProvider({ children }: { children: ReactNode }) {
       pngLongSide: 1700,
       hideOriginal: false,
       warmDaemon: true,
-      batchWorkers: 2,
+      batchWorkers: 3,
       vectorizeShortcut: { ...DEFAULT_SHORTCUT },
       vx: { ...VX_DEFAULTS },
     },
@@ -534,10 +542,10 @@ export function CoreProvider({ children }: { children: ReactNode }) {
   /* v2.3.8 made warm Chrome and parallel pages the default; an older saved copy is re-seeded once. */
   const perfDefaultsPatch = useCallback((): Partial<PanelSettings> => {
     const admin = ((window as any).VBADMIN && (window as any).VBADMIN.defaults) || {};
-    const bw = admin.batchWorkers !== undefined ? parseInt(admin.batchWorkers, 10) : 2;
+    const bw = admin.batchWorkers !== undefined ? parseInt(admin.batchWorkers, 10) : 3;
     return {
       warmDaemon: admin.warmDaemon !== undefined ? !!admin.warmDaemon : true,
-      batchWorkers: (isFinite(bw) && bw >= 1) ? bw : 2,
+      batchWorkers: (isFinite(bw) && bw >= 1) ? bw : 3,
       settingsVersion: SETTINGS_VERSION,
     };
   }, []);
@@ -561,7 +569,7 @@ export function CoreProvider({ children }: { children: ReactNode }) {
       if (raw) {
         const s = JSON.parse(raw);
         patch = { ...patch, ...storedSettingsPatch(s) };
-        if ((parseInt(s && s.settingsVersion, 10) || 1) < SETTINGS_VERSION) patch = { ...patch, ...perfDefaultsPatch() };
+        patch = { ...patch, ...settingsUpgrade(s, perfDefaultsPatch) };
         const savedLang = localStorage.getItem("vb_lang");
         if (savedLang === "pt" || savedLang === "en") lang = savedLang;
       }
@@ -660,7 +668,7 @@ export function CoreProvider({ children }: { children: ReactNode }) {
             const before = stateRef.current.settings;
             let patch = storedSettingsPatch(fileSettings);
             const reseeded = (parseInt(fileSettings && fileSettings.settingsVersion, 10) || 1) < SETTINGS_VERSION;
-            if (reseeded) patch = { ...patch, ...perfDefaultsPatch() };
+            if (reseeded) patch = { ...patch, ...settingsUpgrade(fileSettings, perfDefaultsPatch) };
             const after = clampSettings({ ...before, ...patch });
             const lang = (saved && (saved.lang === "pt" || saved.lang === "en")) ? saved.lang : stateRef.current.lang;
             setStateRaw(prev => ({ ...prev, settings: { ...prev.settings, ...patch }, lang }));

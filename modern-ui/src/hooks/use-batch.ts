@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useCallback } from "react";
 import { useCore } from "../context/core-context";
 import { useHost } from "../hooks/use-host";
 import { recordBugReport } from "../lib/bug-report";
+import { workerCap, rampWorkers, isSiteBusy, staggerWait, SLOW_ITEM_MS } from "../lib/batch-workers";
 
 const JOB_TIMEOUT_MS = 300000; // the agent's own run timeout (daemon /run and host --timeout)
 // A status file that has not changed for a whole job timeout means a lost or frozen run.
@@ -99,6 +100,7 @@ export function useBatch() {
   const daemonTriesRef = useRef<Record<number, number>>({});
   const restartingRef = useRef(false); // a stale Warm Chrome is being restarted
   const staleFailedRef = useRef(false); // that restart timed out in this batch: fail, don't re-arm
+  const lastUploadAtRef = useRef(0); // the last upload start, across batches (stagger)
 
   const lastBatchStatusRef = useRef("");
 
@@ -195,18 +197,20 @@ export function useBatch() {
   const scheduleBatch = useCallback((token: number, batchOverride?: any) => {
     const b = live.current.batch || batchOverride;
     if (!b || b.cancelled || token !== live.current.runToken) return;
-    const wanted = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
-    const limit = live.current.settings.warmDaemon ? wanted : 1;
-    if (!live.current.settings.warmDaemon && wanted > 1 && !b.warnedSequential) {
-      b.warnedSequential = true;
-      actions.log("Parallel workers need Warm Chrome; running the batch one item at a time.");
-    }
+    const limit = Math.max(1, b.workers || 1); // picked at batch start, lowered by backOff
     while ((b.active || 0) < limit && b.next < b.total) {
+      // Uploads start at least STAGGER_MS apart; come back when the gap has passed.
+      const wait = staggerWait(lastUploadAtRef.current, Date.now());
+      if (wait > 0) {
+        if (!b.staggerTimer) b.staggerTimer = setTimeout(() => { b.staggerTimer = 0; scheduleBatch(token, b); }, wait);
+        break;
+      }
       const j = b.jobs[b.next++]; if (!j) continue;
+      lastUploadAtRef.current = Date.now();
       startBatchJob(j, token, b);
     }
     // The first upload is on its way (host calls run in order): close the temp document now.
-    if (b.tempDocOpen) closeTempDoc(b);
+    if (b.tempDocOpen && b.next > 0) closeTempDoc(b);
     if ((b.active || 0) <= 0 && (b.doneCount || 0) >= b.total) finishBatch();
   }, [live, actions, startBatchJob, finishBatch, updateBatchStatus, closeTempDoc]);
 
@@ -224,6 +228,7 @@ export function useBatch() {
     j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; freeSlot(b, j);
     actions.addHistory("batchFailed", "#" + (j.index + 1), false, reason || "error");
     actions.log("Batch item " + (j.index + 1) + " failed: " + (reason || ""));
+    if (isSiteBusy(reason)) backOff(b, /^stuck:|not processing/i.test(reason) ? "stall" : "busy");
     if (!b.cancelled) { updateBatchStatus(); scheduleBatch(token); batchMaybeFinish(); }
     else batchMaybeFinish();
   }, [live.current.batch, actions, updateBatchStatus, scheduleBatch, batchMaybeFinish]);
@@ -336,8 +341,7 @@ export function useBatch() {
         // Old code after an update: restart it once (ctl waits for its runs), requeue like busy.
         restartingRef.current = true;
         actions.log("Warm Chrome runs old code; restarting it after its current runs.");
-        const workers = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
-        waitForWarmDaemon(workers, token, () => { restartingRef.current = false; });
+        waitForWarmDaemon(workerCap(live.current.settings.batchWorkers), token, () => { restartingRef.current = false; });
       }
       if (stale || code === 503 || code === 409) {
         j.stageLabel = actions.t("statusWaitingSlot");
@@ -437,6 +441,7 @@ export function useBatch() {
         return setTimeout(() => pollBatchJob(j, token), 450);
       }
       j.lastStatusAt = Date.now();
+      if (s.state === "vectorizing") { if (!j.vecSince) j.vecSince = now; else if (now - j.vecSince > SLOW_ITEM_MS) backOff(b, "slow"); }
       j.stageLabel = batchStageLabel(s);
       updateBatchStatus();
       const age = Date.now() - Number(s.time || 0);
@@ -459,11 +464,20 @@ export function useBatch() {
         // placed. Not a one-shot run: it writes 'done' before closing its Chrome, which still holds
         // the profile, so that slot frees in the place callback as before.
         j.doneAt = Date.now(); j.agentStatus = s;
+        if (s.timings && Number(s.timings.vectorizeMs) > SLOW_ITEM_MS) backOff(b, "slow");
         if (s.viaDaemon || s.warm) { freeSlot(b, j); scheduleBatch(token); }
         return placeBatchJob(j, s.svgPath, s, token);
       }
       setTimeout(() => pollBatchJob(j, token), 350);
     });
+  }
+
+  /* The site is slowing us down: one upload at a time for the rest of this batch (no cooldown:
+     a batch is minutes long, and a burst is what made the site slow). */
+  function backOff(b: any, cause: string) {
+    if (!b || b.cancelled || (b.workers || 1) <= 1) return;
+    b.workers = 1;
+    actions.log("PERF workers=1 reason=backoff batch=" + b.total + " cause=" + cause);
   }
 
   function placeBatchJob(j: any, svgPath: string, _statusObj: any, token: number) {
@@ -546,6 +560,11 @@ export function useBatch() {
           if (sawStale) actions.log("Warm Chrome restarted: code updated");
           return done();
         }
+        // A running daemon that did not grow (ctl keeps it when a resize fails): use the pages it has.
+        if (running && lastStart && Date.now() - lastStart > 5000) {
+          actions.log("Warm Chrome kept " + cur + " workers (wanted " + workers + "); continuing with them.");
+          return done();
+        }
         sawStale = sawStale || !!s.codeUpdated;
         // ctl refuses to stop a busy stale daemon ("stale-busy"), so ask again now and then.
         if (!lastStart || (s.codeUpdated && Date.now() - lastStart > 15000)) {
@@ -616,8 +635,11 @@ export function useBatch() {
       daemonTriesRef.current = {};
       restartingRef.current = false;
       staleFailedRef.current = false;
-      const workers = Math.max(1, Math.min(4, parseInt(String(live.current.settings.batchWorkers), 10) || 1));
-      batch.workers = live.current.settings.warmDaemon ? workers : 1; // one-shot runs go one at a time
+      const cap = workerCap(live.current.settings.batchWorkers);
+      // One-shot runs (Warm Chrome off) go one at a time.
+      const pick = rampWorkers(count, live.current.settings.warmDaemon ? cap : 1);
+      batch.workers = pick.n;
+      actions.log("PERF workers=" + pick.n + " reason=" + pick.reason + " batch=" + count);
       const exportAvg = perfSummary(jobs.map((jb) => exportStages(jb.exportSteps))).avg;
       actions.log("PERF batch-start items=" + count + " workers=" + batch.workers + " export=" + exportMs + " perItem=" + Math.round(exportMs / count) +
         (Object.keys(exportAvg).length ? " avg: " + kv(exportAvg) : ""));
@@ -627,7 +649,7 @@ export function useBatch() {
         if (!live.current.settings.warmDaemon) return scheduleBatch(token, batch);
         ensureAgentPaths(() => {
           if (token !== live.current.runToken) return;
-          waitForWarmDaemon(workers, token, () => scheduleBatch(token, batch), batch);
+          waitForWarmDaemon(cap, token, () => scheduleBatch(token, batch), batch);
         });
       }
       if (!live.current.bridgeFolder && hostOk) {

@@ -199,9 +199,9 @@ const root=process.env.MS_ROOT,events=process.env.MS_EVENTS;
 const log=e=>fs.appendFileSync(events,JSON.stringify(e)+'\\n');
 const lib=require(path.join(root,'agent/core/lib.js'));
 let n=0;
-lib.launch=async()=>({newPage:async()=>{const id=++n;let url='about:blank',closed=false;return{_id:id,
+lib.launch=async()=>({newPage:async()=>{const id=++n;let url='about:blank',closed=false;log({ev:'newPage',page:id});return{_id:id,
  goto:async u=>{log({ev:'goto',page:id,url:u});await new Promise(r=>setTimeout(r,150));url=u},
- waitForSelector:async()=>{},url:()=>url,isClosed:()=>closed,close:async()=>{closed=true},
+ waitForSelector:async()=>{},url:()=>url,isClosed:()=>closed,close:async()=>{closed=true;log({ev:'close',page:id})},
  setUserAgent:async()=>{},setViewport:async()=>{},setExtraHTTPHeaders:async()=>{},removeAllListeners(){},
  target:()=>({createCDPSession:async()=>({send:async()=>({}),detach:async()=>{}})})}},
  on(){},process:()=>({pid:process.pid}),close:async()=>{}});
@@ -215,9 +215,9 @@ require(path.join(root,'agent/daemon/server.js')).main();
   const info = () => { try { return JSON.parse(fs.readFileSync(parkRecord, 'utf8')); } catch { return null; } };
   await until(() => info()?.port);
   const { port, token } = info();
-  const post = (url, body) => new Promise((resolve, reject) => {
+  const post = (url, body, key = token) => new Promise((resolve, reject) => {
     const data = JSON.stringify(body || {});
-    const req = require('node:http').request({ host: '127.0.0.1', port, path: url, method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VB-Token': token } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    const req = require('node:http').request({ host: '127.0.0.1', port, path: url, method: 'POST', headers: { 'Content-Type': 'application/json', 'X-VB-Token': key } }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
     req.on('error', reject); req.end(data);
   });
   const status = (i) => path.join(base, 'park-status-' + i + '.json');
@@ -236,8 +236,55 @@ require(path.join(root,'agent/daemon/server.js')).main();
   assert(runs[1].parkedAt > 0, 'the reused page was parked: ' + JSON.stringify(runs[1]));
   assert.equal(runs[1].url, 'https://vectorizer.ai/', 'the job starts only after the parking navigation finished');
   assert(!ev.some((e) => e.ev === 'goto' && e.url === 'about:blank'), 'no about:blank between jobs: ' + JSON.stringify(ev));
-  await post('/stop').catch(() => { });
   console.log('ok a finished Warm Chrome page is parked on the home page and the next job gets parkedAt');
+  // Dynamic workers: another worker count resizes the pool in place, Chrome is never restarted.
+  const pages = () => evs(parkEvents).filter((e) => e.ev === 'newPage').length;
+  const before = pages();
+  assert.equal(await post('/workers', { workers: 3 }, 'wrong'), 401, 'resize needs the token');
+  assert.equal(await post('/workers', { workers: 3 }), 200);
+  assert.equal(info().workers, 3, 'the record shows the new size');
+  assert.equal(pages() - before, 2, 'two more pages pre-opened up to the cap');
+  assert.equal(await post('/workers', { workers: 9 }), 200);
+  assert.equal(info().workers, 4, 'the 1-4 clamp holds');
+  // The real controller asked for 2: it resizes the running daemon instead of stopping it.
+  const pid = info().pid;
+  const out = cp.execFileSync(process.execPath, [path.join(root, 'agent/daemon/ctl.js'), 'start', '--profile', parkProfile, '--work', parkWork, '--workers', '2'], { encoding: 'utf8' });
+  assert.equal(JSON.parse(out).workers, 2, out);
+  assert.equal(info().pid, pid, 'same daemon process, not restarted');
+  assert.equal(info().workers, 2);
+  assert.equal(evs(parkEvents).filter((e) => e.ev === 'close').length, 2, 'the free pages above the new size are closed');
+  assert.equal(await post('/run', job(3)), 202, 'the resized daemon still runs jobs');
+  await until(() => state(3) === 'done');
+  console.log('ok a worker-count change resizes the Warm Chrome pool in place (token, 1-4 clamp, ctl start)');
+  await post('/stop').catch(() => { });
+}
+
+async function resizeFailCase() {
+  // A resize the daemon cannot do (here /workers answers 500) must never stop it: its jobs keep running.
+  const work = path.join(base, 'resize-fail'), profile = path.join(work, 'profile');
+  fs.mkdirSync(profile, { recursive: true });
+  const { codeFingerprint } = require(path.join(root, 'agent/daemon/fingerprint.js'));
+  const fingerprint = codeFingerprint();
+  const hits = [];
+  const server = require('node:http').createServer((req, res) => {
+    hits.push(req.method + ' ' + req.url);
+    const body = req.url === '/health' ? { ok: true, pid: process.pid, profile, workers: 1, active: 1, state: 'ready', fingerprint, stale: false } : { ok: false };
+    res.writeHead(req.url === '/health' ? 200 : 500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const record = path.join(work, 'agent-daemon.json');
+  fs.writeFileSync(record, JSON.stringify({ time: Date.now(), pid: process.pid, port: server.address().port, profile, workers: 1, state: 'ready', token: 'tok', fingerprint }));
+  try {
+    const out = await new Promise((resolve, reject) => cp.execFile(process.execPath, [path.join(root, 'agent/daemon/ctl.js'), 'start', '--profile', profile, '--work', work, '--workers', '3'], { encoding: 'utf8' }, (e, so) => e ? reject(e) : resolve(so)));
+    const r = JSON.parse(out);
+    assert.equal(r.workers, 1, out);
+    assert.match(r.message, /kept with 1 workers/);
+    assert(hits.includes('POST /workers'), hits.join(' '));
+    assert(!hits.some((h) => h.startsWith('POST /stop')), 'no /stop after a failed resize: ' + hits.join(' '));
+    assert(fs.existsSync(record), 'the daemon record is left alone');
+  } finally { server.close(); }
+  console.log('ok a failed resize keeps the running Warm Chrome (no /stop, jobs keep running)');
 }
 
 async function until(fn, ms = 4000) {
@@ -433,6 +480,7 @@ async function main() {
     fs.rmSync(record);
     await fingerprintCases();
     await parkingCases();
+    await resizeFailCase();
   } finally {
     try { daemon.kill(); } catch { }
     for (const d of fakes) { try { d.kill(); } catch { } }

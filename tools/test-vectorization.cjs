@@ -8,12 +8,16 @@ const { stripTypeScriptTypes } = require('node:module');
 
 const root = path.resolve(__dirname, '..');
 const timers = [];
-const later = (fn) => { timers.push(fn); };
+// A test may set onTimer to move its own clock by each timer's delay before it runs.
+let onTimer = null;
+const later = (fn, ms) => { timers.push([fn, ms || 0]); };
 function flush() {
   let count = 0;
   while (timers.length) {
     if (++count > 500) throw Error('timed out draining simulated callbacks');
-    timers.shift()();
+    const [fn, ms] = timers.shift();
+    if (onTimer) onTimer(ms);
+    fn();
   }
 }
 function host(selection) {
@@ -130,7 +134,10 @@ function panel(h, options = {}) {
       });
     }
   }
-  const compiled = stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-batch.ts'), 'utf8'))
+  // The hook's imports are dropped; batch-workers.ts goes in front (stagger off unless a test asks).
+  const workersLib = stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/batch-workers.ts'), 'utf8'))
+    .replace(/^export /gm, '').replace(/STAGGER_MS = \d+/, 'STAGGER_MS = ' + (options.staggerMs || 0));
+  const compiled = workersLib + '\n' + stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-batch.ts'), 'utf8'))
     .replace(/^import .*;\s*$/gm, '').replace('export function useBatch()', 'function useBatch()')
     + '\nmodule.exports = { useBatch };';
   const module = { exports: {} };
@@ -181,7 +188,8 @@ for (const warm of [false, true]) {
   // message, nothing re-arms (flush() throws on an endless timer loop), no per-item run.js.
   let clock = Date.now();
   class FakeDate extends Date { static now() { return clock += 5000; } }
-  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
+  // 5 items ramp to 2 workers, so two items are held at once.
+  const h = host(Array.from({ length: 5 }, (_, i) => item(i * 20, 20, 10, 10)));
   let stale = false, posts = 0;
   const p = panel(h, {
     warm: true, Date: FakeDate,
@@ -190,9 +198,10 @@ for (const warm of [false, true]) {
   });
   run(p);
   const failed = p.history.filter((v) => v.type === 'batchFailed' && v.name.startsWith('#'));
-  assert.deepEqual(failed.map((v) => v.detail), ['statusWarmRestartFailed', 'statusWarmRestartFailed']);
+  assert.deepEqual(failed.map((v) => v.detail), Array(5).fill('statusWarmRestartFailed'));
   assert.equal(summary(p).success, false);
   assert.equal(p.launches.length, 0, 'no per-item run.js while Warm Chrome owns the profile');
+  // Items 1 and 2 are each posted once and held; items 3-5 fail without a post.
   assert.equal(posts, 2, 'each item posted once; held items were not re-posted');
   assert(p.daemonStarts() >= 2 && p.daemonStarts() <= 24, 'daemon-start re-sent about every 15 s: ' + p.daemonStarts());
   // The next batch starts clean: a restarted daemon serves it.
@@ -230,6 +239,127 @@ for (const warm of [false, true]) {
   assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length, 1);
   assert.equal(p.launches.length, 0, 'nothing is uploaded after the Stop');
   console.log('ok a Stop during the export still closes the temp document');
+}
+
+{
+  // Dynamic workers: the pure rules in batch-workers.ts.
+  const wl = { exports: {} };
+  vm.runInNewContext(stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/batch-workers.ts'), 'utf8')).replace(/^export /gm, '') +
+    '\nmodule.exports = { workerCap, rampWorkers, isSiteBusy, staggerWait, STAGGER_MS, SLOW_ITEM_MS, RAMP_MAX };', { module: wl, String, Math, parseInt, isFinite });
+  const { workerCap, rampWorkers, isSiteBusy, staggerWait, STAGGER_MS, SLOW_ITEM_MS, RAMP_MAX } = wl.exports;
+  assert.deepEqual([STAGGER_MS, SLOW_ITEM_MS, RAMP_MAX], [1500, 20000, 3]);
+  assert.deepEqual([1, 4, 5, 7, 8, 30].map((n) => rampWorkers(n, 3).n), [1, 1, 2, 2, 3, 3]);
+  assert.deepEqual([rampWorkers(30, 3).reason, rampWorkers(3, 1).reason], ['ramp', 'ramp']);
+  assert.deepEqual([rampWorkers(8, 2), rampWorkers(5, 1)].map((r) => r.n + ':' + r.reason), ['2:cap', '1:cap']);
+  assert.deepEqual([4, 3, 2, 1, 0, 'x', undefined, '2'].map(workerCap), [3, 3, 2, 1, 1, 1, 1, 2]);
+  assert.equal(isSiteBusy('vectorizer.ai is busy (workers overloaded). Try again later.'), true);
+  assert.equal(isSiteBusy('vectorizer.ai is not processing your image (stuck at 1%). Try again later.'), true);
+  assert.equal(isSiteBusy('stuck: vectorizing (time limit)'), true);
+  for (const other of ['login required', 'agent failed', 'no SVG', 'statusWarmRestartFailed', '']) assert.equal(isSiteBusy(other), false, other);
+  assert.deepEqual([staggerWait(0, 5), staggerWait(1000, 1500), staggerWait(1000, 3000)], [0, 1000, 0]);
+  console.log('ok worker rules: ramp 1/2/3 at 1-4/5-7/8+, capped by the setting (max 3), busy/stall reasons, stagger');
+}
+
+/* A Warm Chrome batch on a clock that only timers move. itemStatus(i, msSinceFirstPoll) gives item i's status. */
+function rampBatch(n, itemStatus, extra = {}) {
+  let clock = 1e12;
+  class FakeDate extends Date { static now() { return clock; } }
+  const firstPoll = {}, posts = [];
+  let p = null;
+  onTimer = (ms) => { clock += ms; };
+  try {
+    p = panel(host(Array.from({ length: n }, (_, i) => item(i * 20, 20, 10, 10))), Object.assign({
+      warm: true, workers: 3, Date: FakeDate, staggerMs: 1500,
+      daemonStatus: () => ({ state: 'ready', workers: 3, port: 9999, token: 'test' }),
+      xhr: () => { posts.push({ t: clock, active: p.live.batch.active, workers: p.live.batch.workers }); return { status: 202 }; },
+      status: (script) => {
+        const i = +script.match(/-(\d+)\.json/)[1];
+        if (firstPoll[i] === undefined) firstPoll[i] = clock;
+        return Object.assign({ time: clock, viaDaemon: true, warm: true }, itemStatus(i, clock - firstPoll[i]));
+      },
+    }, extra));
+    run(p);
+  } finally { onTimer = null; }
+  return { p, posts };
+}
+const healthy = (ms) => (t) => t < ms ? { state: 'vectorizing' } : { state: 'done', svgPath: 'C:/test/out.svg' };
+
+{
+  const { p, posts } = rampBatch(8, (i, t) => healthy(5000)(t));
+  assert(p.logs.includes('PERF workers=3 reason=ramp batch=8'), p.logs.join('\n'));
+  assert.equal(posts.length, 8);
+  assert.equal(Math.max(...posts.map((v) => v.active)), 3, 'three uploads run side by side: ' + JSON.stringify(posts));
+  for (let k = 1; k < posts.length; k++) assert(posts[k].t - posts[k - 1].t >= 1500, 'uploads start 1.5 s apart: ' + JSON.stringify(posts));
+  assert(!p.logs.some((m) => /reason=backoff/.test(m)));
+  assert.equal(summary(p).success, true);
+  assert.equal(p.placements.length, 8);
+  console.log('ok 8 images ramp to 3 workers, uploads start at least 1.5 s apart');
+}
+
+{
+  const four = rampBatch(4, (i, t) => healthy(5000)(t));
+  assert(four.p.logs.includes('PERF workers=1 reason=ramp batch=4'));
+  assert.equal(Math.max(...four.posts.map((v) => v.active)), 1);
+  const five = rampBatch(5, (i, t) => healthy(5000)(t));
+  assert(five.p.logs.includes('PERF workers=2 reason=ramp batch=5'));
+  assert.equal(Math.max(...five.posts.map((v) => v.active)), 2);
+  const capped = rampBatch(8, (i, t) => healthy(5000)(t), { workers: 2, daemonStatus: () => ({ state: 'ready', workers: 2, port: 9999, token: 'test' }) });
+  assert(capped.p.logs.includes('PERF workers=2 reason=cap batch=8'), capped.p.logs.join('\n'));
+  assert.equal(Math.max(...capped.posts.map((v) => v.active)), 2);
+  const four4 = rampBatch(8, (i, t) => healthy(5000)(t), { workers: 4 });
+  assert(four4.p.logs.includes('PERF workers=3 reason=ramp batch=8'), 'the setting 4 still ramps to 3 at most');
+  const oneShot = panel(host(Array.from({ length: 5 }, (_, i) => item(i * 20, 20, 10, 10))), { workers: 3 });
+  run(oneShot);
+  assert(oneShot.logs.includes('PERF workers=1 reason=cap batch=5'), 'Warm Chrome off: one at a time');
+  assert.equal(summary(oneShot).success, true);
+  console.log('ok 4 images use 1 worker, 5 use 2, the setting caps it, Warm Chrome off stays at 1');
+}
+
+for (const [cause, status] of [
+  ['slow', (i, t) => i === 0 ? healthy(25000)(t) : healthy(5000)(t)],
+  ['busy', (i, t) => i === 0 ? { state: 'error', message: 'vectorizer.ai is busy (workers overloaded). Try again later.' } : healthy(5000)(t)],
+  ['stall', (i, t) => i === 0 ? { state: 'error', message: 'vectorizer.ai is not processing your image (stuck at 1%). Try again later.' } : healthy(5000)(t)],
+]) {
+  const { p, posts } = rampBatch(8, status);
+  assert(p.logs.includes('PERF workers=3 reason=ramp batch=8'));
+  assert.deepEqual(p.logs.filter((m) => /reason=backoff/.test(m)), ['PERF workers=1 reason=backoff batch=8 cause=' + cause], p.logs.join('\n'));
+  const after = posts.filter((v) => v.workers === 1);
+  assert(after.length > 0, 'items were still started after the back-off');
+  assert(after.every((v) => v.active === 1), 'one upload at a time after the back-off: ' + JSON.stringify(posts));
+  assert.equal(posts.length, 8);
+  assert.equal(p.live.batch, null, 'the batch finished');
+  console.log('ok back-off to 1 worker for the rest of the batch: ' + cause);
+}
+
+{
+  // Warm Chrome stays smaller than the cap (ctl kept it when a resize failed): the batch goes on with it.
+  const { p, posts } = rampBatch(8, (i, t) => healthy(3000)(t), { daemonStatus: () => ({ state: 'ready', workers: 1, port: 9999, token: 'test' }) });
+  assert(p.logs.includes('Warm Chrome kept 1 workers (wanted 3); continuing with them.'), p.logs.join('\n'));
+  assert(!p.logs.some((m) => /not ready in 20s/.test(m)), 'no 20 s wait and no per-item fallback');
+  assert.equal(p.daemonStarts(), 1, 'one start (resize) request');
+  assert.equal(posts.length, 8);
+  assert.equal(summary(p).success, true);
+  console.log('ok a Warm Chrome that did not grow is used as it is after 5 s');
+}
+
+{
+  // The stagger also holds between two batches.
+  let clock = 1e12;
+  class FakeDate extends Date { static now() { return clock; } }
+  const posts = [];
+  onTimer = (ms) => { clock += ms; };
+  try {
+    const p = panel(host([item(1, 20, 10, 10)]), {
+      warm: true, workers: 3, Date: FakeDate, staggerMs: 1500,
+      daemonStatus: () => ({ state: 'ready', workers: 3, port: 9999, token: 'test' }),
+      xhr: () => { posts.push(clock); return { status: 202 }; },
+      status: () => ({ state: 'done', svgPath: 'C:/test/out.svg', time: clock, viaDaemon: true, warm: true }),
+    });
+    run(p); run(p);
+  } finally { onTimer = null; }
+  assert.equal(posts.length, 2);
+  assert(posts[1] - posts[0] >= 1500, 'the next batch waits for the gap: ' + (posts[1] - posts[0]));
+  console.log('ok the 1.5 s upload gap also holds across consecutive batches');
 }
 
 for (const [label, stuck, detail] of [
@@ -351,12 +481,12 @@ for (const [label, stuck, detail] of [
   });
   run(withT);
   const start = withT.logs.find((m) => /^PERF batch-start /.test(m));
-  assert.match(start, /^PERF batch-start items=2 workers=2 export=\d+ perItem=\d+ avg: export=\d+ export\.tag=\d+ export\.prep=\d+ export\.add=\d+ export\.duplicate=\d+ export\.activate=\d+ export\.fit=\d+ export\.png=\d+ export\.clear=\d+ export\.reactivate=\d+$/);
+  assert.match(start, /^PERF batch-start items=2 workers=1 export=\d+ perItem=\d+ avg: export=\d+ export\.tag=\d+ export\.prep=\d+ export\.add=\d+ export\.duplicate=\d+ export\.activate=\d+ export\.fit=\d+ export\.png=\d+ export\.clear=\d+ export\.reactivate=\d+$/);
   assert(withT.logs.some((m) => /^PERF batch-tempclose ms=\d+$/.test(m)), 'the deferred close has its own PERF line');
   const line = withT.logs.find((m) => /^PERF item=1 /.test(m));
   assert.match(line, /^PERF item=1 mode=warm total=\d+ export=\d+ export\.tag=\d+ .* export\.clear=\d+ send=\d+ wait=\d+ agent=9000 agent\.load=1200 agent\.upload=300 agent\.sizecheck=40 agent\.vectorize=6000 agent\.download=500 poll=\d+ place=\d+ resultpage=\/->\/images\/x$/);
   const sum = withT.logs.find((m) => /^PERF batch-summary /.test(m));
-  assert.match(sum, /^PERF batch-summary items=2 ok=2 failed=0 skipped=0 workers=2 wall=\d+ avg: .*agent\.vectorize=6000.* slowest=agent\.vectorize:6000$/);
+  assert.match(sum, /^PERF batch-summary items=2 ok=2 failed=0 skipped=0 workers=1 wall=\d+ avg: .*agent\.vectorize=6000.* slowest=agent\.vectorize:6000$/);
   // Absent fields: an older host (no exportSteps) and an older one-shot agent (no timings).
   const oldHost = host([item(1, 20, 10, 10)]);
   const realPrepare = oldHost.VB.prepareBatch;
@@ -566,7 +696,7 @@ for (const warm of [false, true]) {
 (async () => {
   const os = require('node:os');
   const { EventEmitter } = require('node:events');
-  const { runJob, downloadHandler, DOWNLOAD_PATTERN, PROGRESS_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, stalledRead, SITE_STALL_MS, PARK_MAX_MS } = require(path.join(root, 'agent/vectorizer/job.js'));
+  const { runJob, downloadHandler, DOWNLOAD_PATTERN, PROGRESS_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, BUSY_PROBE, BUSY_MESSAGE, stalledRead, SITE_STALL_MS, PARK_MAX_MS } = require(path.join(root, 'agent/vectorizer/job.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-download-'));
   // A PNG header (signature + IHDR) is all the agent reads before upload.
   const pngHeader = (w, h) => {
@@ -638,6 +768,7 @@ for (const warm of [false, true]) {
           if (opts.progress && url.endsWith('/images/processing')) dom.process = opts.progress(Date.now() - t0);
           return live();
         }
+        if (fn === BUSY_PROBE) return !!opts.overloaded && Date.now() - t0 >= opts.overloaded;
         if (src.includes('FileInput-Field')) return live(); // the parked-page check
         if (src.includes("'<' + tag")) return '<div class="Modal"><span>Processamento</span><div class="Bar"><div style="width:1%"></div></div></div>'; // MODAL_HTML_PROBE
         if (fn === RESULT_PROBE || fn === LINK_ENABLED_PROBE) {
@@ -785,6 +916,18 @@ for (const warm of [false, true]) {
     assert.equal(unreadable.result.state, 'done', JSON.stringify(unreadable.result));
     assert.equal(SITE_STALL_MS, 90000, 'one named stall limit');
     console.log('ok a stalled site progress ends as a clear error; moving or unreadable progress never does');
+
+    // "Workers overloaded" on the page ends the item at once as busy, long before the stall limit.
+    const busyT0 = Date.now();
+    const busy = await fakeRun(paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }, undefined,
+      { stall: true, overloaded: 1500, slowDiagMs: 60000, debug: path.join(temp, 'dbg-busy') });
+    assert.equal(busy.result.state, 'error');
+    assert.equal(busy.status.message, BUSY_MESSAGE);
+    assert(Date.now() - busyT0 < 10000, 'reported within seconds, not after the 90 s stall');
+    assert(!busy.calls.includes('Fetch.enable'));
+    const realProbe = (text) => { const before = global.document; global.document = { body: { innerText: text } }; try { return BUSY_PROBE(); } finally { global.document = before; } };
+    assert.deepEqual([realProbe('Error: Workers overloaded, retrying'), realProbe('Processamento 1%'), realProbe('')], [true, false, false]);
+    console.log('ok "workers overloaded" on the page ends the item early as busy (wording inferred, not captured)');
 
     // The probes against the fake DOM with the real ids.
     const probe = (state, pathname, fn) => withDom(Object.assign({ upload: 0, process: 0, href: '#', form: false }, state), pathname, fn);

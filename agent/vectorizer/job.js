@@ -230,6 +230,11 @@ const PROGRESS_PROBE = () => {
 /* Stalled = the upload is in (upload bar full) but processing never left its floor (the site shows
    "Processamento 1%"), on /images/processing. The site itself never times this out. */
 const PROCESS_FLOOR = 0.05;
+/* Unverified, inferred from the site's JS (REA): an overloaded worker closes the socket with reason -3
+   ("Workers overloaded") and the page retries 3 times. That the text then shows on the page is an
+   assumption, not yet captured. Read every second while vectorizing, so the panel can back off early. */
+const BUSY_PROBE = () => /workers overloaded/i.test((document.body && document.body.innerText) || '');
+const BUSY_MESSAGE = 'vectorizer.ai is busy (workers overloaded). Try again later.';
 function stalledRead(r) {
   return !!r && r.path === '/images/processing' && r.upload !== null && r.upload >= 0.99 && r.process !== null && r.process <= PROCESS_FLOOR;
 }
@@ -283,6 +288,8 @@ async function saveSlowState(page, debugDir, stamp, elapsedMs) {
 
 // Thrown by the vectorize watcher when the site's own progress stops moving.
 class SiteStalled { constructor(pct) { this.pct = pct; } }
+// Thrown by the same watcher when the page says its workers are overloaded.
+class SiteBusy { }
 
 // Thrown by report() when Stop has marked the status 'cancelled': runJob ends quietly.
 const CANCELLED = { cancelled: true };
@@ -421,6 +428,9 @@ async function runJob(opts) {
         progressAt = now;
         let read = null;
         try { read = await page.evaluate(PROGRESS_PROBE); } catch (e) { read = null; }
+        let busy = false;
+        try { busy = await page.evaluate(BUSY_PROBE); } catch (e) { busy = false; }
+        if (busy === true) { await snapshot(); throw new SiteBusy(); }
         if (!stalledRead(read)) stallSince = 0;
         else if (!stallSince) stallSince = now;
         else if (now - stallSince >= stallMs) { await snapshot(); throw new SiteStalled(Math.round(read.process * 100)); }
@@ -433,6 +443,7 @@ async function runJob(opts) {
       const done = await pollPage(page, RESULT_PROBE, Math.min(240000, Math.max(60000, timeout - 5000)), 250, onTick);
       if (!done || !done.ready) await pollPage(page, LINK_ENABLED_PROBE, 30000, 250, onTick);
     } catch (e) {
+      if (e instanceof SiteBusy) { const err = makeRunError(BUSY_MESSAGE); report(err); return err; }
       if (e instanceof SiteStalled) {
         const err = makeRunError('vectorizer.ai is not processing your image (stuck at ' + e.pct + '%). Try again later.');
         report(err); return err;
@@ -626,5 +637,5 @@ async function runJob(opts) {
   }
 }
 
-module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN, pngPixels, PROGRESS_PROBE, MODAL_HTML_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, stalledRead, SITE_STALL_MS, PARK_MAX_MS };
+module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN, pngPixels, PROGRESS_PROBE, MODAL_HTML_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, BUSY_PROBE, BUSY_MESSAGE, stalledRead, SITE_STALL_MS, PARK_MAX_MS };
 

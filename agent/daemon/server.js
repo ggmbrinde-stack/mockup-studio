@@ -11,6 +11,7 @@
                       503 { stale: true } once the agent code on disk no longer matches
                       the fingerprint taken at startup (daemon/ctl.js or run.js restart it)
      POST /signin-check -> { state: signedIn|signedOut|unknown, reason } on a pooled page
+     POST /workers -> { workers } resizes the page pool in place (1-4, token required)
      POST /stop    -> stops daemon and browser
 
    Notes:
@@ -208,6 +209,24 @@ async function main() {
       if (req.method === 'POST' && url === '/stop') {
         send(res, 200, { ok: true, stopping: true });
         return shutdown('stop');
+      }
+      // Resize the pool in place (ctl start with another N): a worker-count change never restarts Chrome.
+      if (req.method === 'POST' && url === '/workers') {
+        let body;
+        try { body = await readJson(req); } catch (e) { return send(res, 400, { ok: false, error: 'unreadable body' }); }
+        if (!authorized(req, body)) return send(res, 401, { ok: false, error: 'missing or wrong daemon token' });
+        const n = parseInt(body && body.workers, 10);
+        if (!isFinite(n)) return send(res, 400, { ok: false, error: 'missing workers' });
+        maxWorkers = Math.max(1, Math.min(4, n));
+        while (freePages.length && freePages.length + active > maxWorkers) {
+          const p = freePages.shift();
+          try { if (p && !p.isClosed()) await p.close(); } catch (e) {}
+        }
+        while (freePages.length + active < maxWorkers) {
+          try { freePages.push(await newWorkerPage()); } catch (e) { break; }
+        }
+        writeInfo(port);
+        return send(res, 200, { ok: true, workers: maxWorkers });
       }
       if (req.method === 'POST' && url === '/signin-check') {
         if (!authorized(req, null)) return send(res, 401, { ok: false, error: 'missing or wrong daemon token' });

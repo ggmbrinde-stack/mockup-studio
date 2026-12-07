@@ -45,13 +45,13 @@ async function waitForExit(info, timeoutMs) {
   return !processesAlive(info);
 }
 
-function reqJson(method, port, urlPath, timeoutMs) {
+function reqJson(method, port, urlPath, timeoutMs, body, headers) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ hostname: '127.0.0.1', port, path: urlPath, method, timeout: timeoutMs || 2000 }, res => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: urlPath, method, timeout: timeoutMs || 2000, headers: headers || {} }, res => {
       let out = ''; res.on('data', c => out += c); res.on('end', () => { try { resolve(JSON.parse(out)); } catch (e) { resolve(null); } });
     });
     req.on('timeout', () => { try { req.destroy(); } catch (e) {} reject(new Error('timeout')); });
-    req.on('error', reject); req.end();
+    req.on('error', reject); req.end(body);
   });
 }
 
@@ -137,6 +137,17 @@ async function main() {
           // A daemon started before an update runs old code: restart it, but never mid-run.
           const codeStale = isStale(h);
           if (cur === workers && !codeStale) { console.log(JSON.stringify(h)); return; }
+          if (!codeStale) {
+            // Another worker count: resize the running pool. Never stop an up-to-date daemon for it,
+            // even when the resize fails: its running jobs would die. The batch uses the pages it has.
+            let r = null;
+            if (info.token) {
+              try { r = await reqJson('POST', info.port, '/workers', 15000, JSON.stringify({ workers }), { 'Content-Type': 'application/json', 'X-VB-Token': String(info.token) }); } catch (e) { }
+            }
+            if (r && r.ok && Number(r.workers) === workers) { console.log(JSON.stringify(Object.assign({}, h, { workers }))); return; }
+            console.log(JSON.stringify(Object.assign({}, h, { message: 'Warm Chrome kept with ' + cur + ' workers: resize to ' + workers + ' failed' })));
+            return;
+          }
           if (codeStale && Number(h.active) > 0) { console.log(JSON.stringify({ ok: false, state: 'stale-busy', active: h.active })); process.exitCode = 1; return; }
           if (codeStale) restarted = 'Warm Chrome restarted: code updated';
           markStopping(ip, info);
