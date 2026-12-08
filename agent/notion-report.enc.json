@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "kdf": "scrypt",
+  "N": 262144,
+  "r": 8,
+  "p": 1,
+  "salt": "kwsh3sm1j2eVdPDRD7fqGA==",
+  "iv": "JcPRh8HQaP4dYvSC",
+  "tag": "EBKyV+mj207OOWJ9mq3png==",
+  "ct": "aEX2/BuAfhoqWWng6AUAENsek9aeq8ESEFOr6PI5wc8XCnKDde5jwr3sOZd90VHmY3Hy1gE96JtbftO2r2k="
+}

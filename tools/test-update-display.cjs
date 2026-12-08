@@ -100,6 +100,8 @@ ch.exports.setCommitsChannelEnabled(true);
 const hookFile = path.join(root, 'modern-ui/src/hooks/use-vectorizer.ts');
 const hookSource = stripTypeScriptTypes(fs.readFileSync(hookFile, 'utf8'))
   .replace(/^import .*;\s*$/gm, '').replace('export function useVectorizer', 'function useVectorizer');
+const wk = { exports: {} };
+vm.runInNewContext(stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/warm-keeper.ts'), 'utf8')).replace(/export /g, '') + '\nmodule.exports = { newKeeper, keeperShouldStart, keeperStarted, keeperSaw, keeperState };', { module: wk });
 const jobs = new Map(), callbacks = [], effects = [];
 const state = { settings: {}, update: {} };
 const actions = { live: state, t: key => key, extensionVersion: () => '3.0.7', events: {}, setState: next => Object.assign(state, next) };
@@ -112,6 +114,7 @@ vm.runInNewContext(hookSource + '\nuseVectorizer();', {
     evalJsx: (script, callback) => callbacks.push({ script, callback }),
     parseResult: txt => txt ? JSON.parse(txt) : {},
   }),
+  ...wk.exports, recordBugReport: () => {}, exportNote: () => '', workerCap: n => n, startSignIn: () => {}, checkSignIn: () => {},
   isFreshUpdateCheck, updateCheckDisplay, updateRunStatus, effectiveChannel: ch.exports.effectiveChannel,
   setTimeout: (callback, delay) => { jobs.set(++timer, { callback, delay }); return timer; },
   clearTimeout: id => jobs.delete(id),

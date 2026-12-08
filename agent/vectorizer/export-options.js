@@ -119,17 +119,46 @@ function buildFieldWrites(raw) {
 
 /* Written into the page: finds each field by name and puts it in the state the
    panel asked for. Radios and checkboxes are clicked so the site's own handlers
-   run; text fields get input/change events. Returns what it changed and what it
-   could not find, so a change on their side shows up in the log instead of
-   silently producing a different file. */
+   run; text fields get the native value setter (so a React-controlled input
+   really takes it) and input/change events. A number is rounded to the input's
+   own min/max/step, because a value off its step makes the form invalid and the
+   browser then refuses the Download submit without a word. Returns what it
+   changed, what it could not find and each field's state before the write
+   (as writes, so a field can be put back), so a change on their side shows up in
+   the log instead of silently producing a different file. */
 function applyWritesInPage(list) {
-  const out = { applied: [], missing: [], values: {} };
+  const out = { applied: [], missing: [], values: {}, changed: 0, before: {}, adjusted: {} };
   const fire = (el, types) => {
     for (let i = 0; i < types.length; i++) {
       try { el.dispatchEvent(new Event(types[i], { bubbles: true })); } catch (e) { }
     }
   };
   const truthy = v => v === 'true' || v === '1';
+  const setValue = (el, v) => {
+    let proto = Object.getPrototypeOf(el);
+    let d = null;
+    while (proto && !(d = Object.getOwnPropertyDescriptor(proto, 'value'))) proto = Object.getPrototypeOf(proto);
+    if (d && d.set) d.set.call(el, v); else el.value = v;
+  };
+  const attr = (el, a) => (el.getAttribute ? el.getAttribute(a) : null);
+  const fitStep = (el, v) => {
+    const n = parseFloat(v);
+    const type = String(el.type || '').toLowerCase();
+    const num = a => { const x = parseFloat(attr(el, a)); return isFinite(x) ? x : null; };
+    const min = num('min');
+    const max = num('max');
+    const stepAttr = attr(el, 'step');
+    let step = stepAttr === 'any' ? null : num('step');
+    if (step === null && stepAttr !== 'any' && (type === 'number' || type === 'range')) step = 1; // the HTML default
+    if (!isFinite(n) || (min === null && max === null && step === null)) return String(v);
+    const base = min === null ? 0 : min;
+    let x = n;
+    if (step && step > 0) x = base + Math.round((x - base) / step) * step;
+    if (max !== null && x > max) x = step && step > 0 ? base + Math.floor((max - base) / step) * step : max;
+    if (min !== null && x < min) x = min;
+    const dec = s => { const t = String(s == null ? '' : s).split('.')[1]; return t ? t.length : 0; };
+    return String(Number(x.toFixed(Math.min(10, Math.max(dec(stepAttr), dec(attr(el, 'min')))))));
+  };
 
   for (let i = 0; i < list.length; i++) {
     const w = list[i];
@@ -147,12 +176,16 @@ function applyWritesInPage(list) {
       const want = String(w.value).toLowerCase();
       const radio = els.filter(e => String(e.value).toLowerCase() === want)[0];
       if (radio) {
-        if (!radio.checked) radio.click();
+        const was = els.filter(e => e.checked)[0];
+        if (was) out.before[used] = { names: [used], value: String(was.value), kind: 'pick' };
+        if (!radio.checked) { radio.click(); out.changed++; }
         else fire(radio, ['input', 'change']);
       } else {
         const single = els[0];
         if (single && String(single.tagName).toUpperCase() === 'SELECT') {
-          single.value = w.value;
+          out.before[used] = { names: [used], value: String(single.value), kind: 'pick' };
+          if (String(single.value) !== String(w.value)) out.changed++;
+          setValue(single, w.value);
           fire(single, ['input', 'change']);
         } else {
           out.missing.push(used + '=' + w.value);
@@ -162,11 +195,17 @@ function applyWritesInPage(list) {
     } else if (w.kind === 'flag') {
       const box = els.filter(e => e.type === 'checkbox')[0] || els[0];
       const want = truthy(w.value);
-      if (!!box.checked !== want) box.click();
+      out.before[used] = { names: [used], value: String(!!box.checked), kind: 'flag' };
+      if (!!box.checked !== want) { box.click(); out.changed++; }
       else fire(box, ['input', 'change']);
     } else {
       const single = els[0];
-      single.value = w.value;
+      const prev = String(single.value);
+      const v = fitStep(single, w.value);
+      if (v !== String(w.value)) out.adjusted[used] = { asked: String(w.value), used: v };
+      out.before[used] = { names: [used], value: prev, kind: 'value' };
+      if (prev !== v && !(isFinite(parseFloat(prev)) && parseFloat(prev) === parseFloat(v))) out.changed++;
+      setValue(single, v);
       fire(single, ['input', 'change', 'blur']);
     }
 
@@ -179,16 +218,88 @@ function applyWritesInPage(list) {
   return out;
 }
 
-async function applyExportOptions(page, raw) {
-  const writes = buildFieldWrites(raw);
+/* Read inside the page: the Download control and its form. Lists every field the
+   browser would refuse the submit for (validity only, so no 'invalid' events fire
+   and nothing shows on screen). `clicked` is false on a button the agent clicked
+   before, so the site re-rendered it. */
+function formStateInPage() {
+  const btn = document.querySelector('button.export_download_button') || document.querySelector('a.App-downloadLink');
+  const form = btn ? (btn.form || (btn.closest ? btn.closest('form') : null)) : null;
+  const shown = el => !!(el && el.getClientRects && el.getClientRects().length);
+  const attr = (el, a) => (el.getAttribute ? el.getAttribute(a) : null);
+  const els = form ? Array.prototype.slice.call(form.elements || []) : Array.prototype.slice.call(document.querySelectorAll('input, select, textarea'));
+  const invalid = [];
+  for (let i = 0; i < els.length; i++) {
+    const el = els[i];
+    if (!el.willValidate || !el.validity || el.validity.valid) continue;
+    invalid.push({
+      name: el.name || el.id || '', type: String(el.type || ''), value: String(el.value).slice(0, 40),
+      min: attr(el, 'min'), max: attr(el, 'max'), step: attr(el, 'step'), required: !!el.required,
+      visible: shown(el), message: String(el.validationMessage || '')
+    });
+  }
+  let action = '';
+  try { action = form ? new URL(form.getAttribute('action') || '', location.href).pathname : ''; } catch (e) { }
+  return {
+    form: !!form, method: form ? String(attr(form, 'method') || 'get') : '', target: form ? String(attr(form, 'target') || '') : '', action,
+    valid: invalid.length === 0, invalid,
+    button: btn ? {
+      tag: String(btn.tagName || '').toLowerCase(), type: String(btn.type || ''),
+      enabled: !btn.disabled && attr(btn, 'aria-disabled') !== 'true', visible: shown(btn), clicked: !!btn.__vbClicked
+    } : null
+  };
+}
+
+async function applyWrites(page, writes) {
   /* Serialised so the function runs inside the page, not in Node. */
   /* page.evaluate() runs a string as an expression, so the helper is wrapped in
      an IIFE: a bare top-level `return` is a syntax error there. */
-  const result = await page.evaluate(
+  return page.evaluate(
     '(function () { var applyWritesInPage = ' + applyWritesInPage.toString() + ';' +
     ' return applyWritesInPage(' + JSON.stringify(writes) + '); })()'
   );
-  return { writes: writes, applied: result.applied, missing: result.missing, values: result.values };
+}
+
+async function applyExportOptions(page, raw) {
+  const writes = buildFieldWrites(raw);
+  const result = await applyWrites(page, writes);
+  return {
+    writes: writes, applied: result.applied, missing: result.missing, values: result.values,
+    changed: result.changed || 0, before: result.before || {}, adjusted: result.adjusted || {}
+  };
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* After writes that really changed the form: give the site a moment to re-render,
+   then wait (polled from Node: a hidden page throttles its own timers) until the
+   Download control is there and enabled. Returns the last form state. */
+async function settleForm(page, maxMs) {
+  const t0 = Date.now();
+  let state = null;
+  await sleep(100);
+  for (;;) {
+    try { state = await page.evaluate(formStateInPage); } catch (e) { state = null; }
+    if ((state && state.button && state.button.enabled) || Date.now() - t0 >= (maxMs || 2000)) return state;
+    await sleep(100);
+  }
+}
+
+/* The browser would refuse the submit: put the fields we wrote back the way the
+   site had them; if the form is still invalid, use the General preset for this
+   item only. Returns { state, note } (note: '' when nothing had to change). */
+async function fixInvalidForm(page, applied, state) {
+  if (!state || !state.form || state.valid) return { state, note: '' };
+  const before = (applied && applied.before) || {};
+  const names = state.invalid.map(f => f.name).filter(n => before[n]);
+  if (names.length) {
+    await applyWrites(page, names.map(n => before[n]));
+    state = await settleForm(page);
+    if (state && state.valid) return { state, note: 'reverted ' + names.join(', ') };
+  }
+  await applyExportOptions(page, { preset: 'general' });
+  state = await settleForm(page);
+  return { state, note: 'general' };
 }
 
 /* The panel writes its choices next to the Chrome profile, so the agent finds
@@ -224,6 +335,9 @@ module.exports = {
   normalize,
   buildFieldWrites,
   applyExportOptions,
+  formStateInPage,
+  settleForm,
+  fixInvalidForm,
   optionsPath,
   loadOptionsFile
 };

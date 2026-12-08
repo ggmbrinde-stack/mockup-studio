@@ -80,7 +80,7 @@ function host(selection) {
 }
 
 function panel(h, options = {}) {
-  const history = [], events = [], placements = [], launches = [], pendingLaunch = [], pendingPlace = [], reports = [], logs = [];
+  const history = [], events = [], placements = [], launches = [], pendingLaunch = [], pendingPlace = [], pendingExport = [], reports = [], logs = [];
   let daemonStarts = 0;
   const live = {
     runToken: options.runToken || 0, busy: false, waiting: false, login: false, batch: null,
@@ -90,7 +90,7 @@ function panel(h, options = {}) {
     settings: { pngLongSide: 1700, batchWorkers: options.workers || 2, warmDaemon: !!options.warm, hideOriginal: true },
   };
   const actions = {
-    live, t: (key) => key, fmtElapsed: (n) => String(n),
+    live, t: (key) => key, fmtElapsed: (n) => String(n), runElapsedMs: () => 0,
     log(m) { logs.push(m); }, setStatus(s) { live.status = s; }, setDetail(s) { live.detail = s; },
     setState(patch) { Object.assign(live, patch); }, updateButtons() {},
     addHistory(type, name, success, detail) { history.push({ type, name, success, detail }); },
@@ -100,7 +100,14 @@ function panel(h, options = {}) {
   const hostCalls = [];
   const evalJsx = (script, cb = () => {}) => {
     hostCalls.push(script);
-    if (script.startsWith('VB.prepareBatch(')) return later(() => cb(h.VB.prepareBatch(1700)));
+    const args = (name) => JSON.parse('[' + script.slice(name.length + 1, -1) + ']');
+    if (script.startsWith('VB.prepareBatch(')) return later(() => cb(h.VB.prepareBatch(...args('VB.prepareBatch'))));
+    if (script.startsWith('VB.exportBatchItem(')) {
+      const a = args('VB.exportBatchItem');
+      // onExport may change the host first (switch documents) or answer itself (a failed export).
+      const reply = () => cb((options.onExport && options.onExport(a)) || h.VB.exportBatchItem(...a));
+      return options.deferExport ? void pendingExport.push(reply) : later(reply);
+    }
     if (script.startsWith('VB.closeBatchTempDoc')) return later(() => cb(h.VB.closeBatchTempDoc ? h.VB.closeBatchTempDoc() : '{"ok":true,"closed":false}'));
     if (script.startsWith('VB.agentStart(\'run\'')) {
       launches.push(script);
@@ -122,13 +129,15 @@ function panel(h, options = {}) {
       return later(reply);
     }
     if (script.startsWith('VB.restoreBatchNotes')) return later(() => cb(h.VB.restoreBatchNotes()));
+    if (script.startsWith('VB.agentStopAll')) return later(() => cb('ok'));
     if (script.startsWith('VB.daemonStatus')) return later(() => cb(JSON.stringify(options.daemonStatus ? options.daemonStatus() : { state: 'ready', workers: 2, port: 9999, token: 'test' })));
     if (script.startsWith('VB.agentStart(\'daemon-start\'')) { daemonStarts++; return later(() => cb('started')); }
     throw Error('unexpected host call: ' + script);
   };
   class XMLHttpRequest {
     open() {} setRequestHeader() {}
-    send() {
+    send(body) {
+      if (options.onSend) options.onSend(body);
       later(() => {
         const r = options.xhr ? options.xhr() : { status: options.daemonFallback ? 500 : 202 };
         this.status = r.status; this.responseText = r.responseText || ''; this.onload();
@@ -137,8 +146,9 @@ function panel(h, options = {}) {
   }
   // The hook's imports are dropped; batch-workers.ts goes in front (stagger off unless a test asks).
   const workersLib = stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/batch-workers.ts'), 'utf8'))
-    .replace(/^export /gm, '').replace(/STAGGER_MS = \d+/, 'STAGGER_MS = ' + (options.staggerMs || 0));
-  const compiled = workersLib + '\n' + stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-batch.ts'), 'utf8'))
+    .replace(/^export /gm, '').replace(/STAGGER_MS = \d+/, 'STAGGER_MS = ' + (options.staggerMs || 0))
+    .replace(/RAMP_MAX = \d+/, (m) => options.rampMax ? 'RAMP_MAX = ' + options.rampMax : m);
+  const compiled = workersLib + '\n' + noteLib() + '\n' + stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-batch.ts'), 'utf8'))
     .replace(/^import .*;\s*$/gm, '').replace('export function useBatch()', 'function useBatch()')
     + '\nmodule.exports = { useBatch };';
   const module = { exports: {} };
@@ -151,10 +161,34 @@ function panel(h, options = {}) {
     recordBugReport: (stage, code) => reports.push({ stage, code }),
   });
   const hook = module.exports.useBatch();
-  return { hook, live, history, events, placements, launches, pendingLaunch, pendingPlace, reports, logs, hostCalls, setMode: (m) => { resultMode = m; }, daemonStarts: () => daemonStarts };
+  return { hook, actions, evalJsx, live, history, events, placements, launches, pendingLaunch, pendingPlace, pendingExport, reports, logs, hostCalls, setMode: (m) => { resultMode = m; }, daemonStarts: () => daemonStarts };
 }
 
+// lib/export-note.ts as plain JS (the hooks import it).
+function noteLib() { return stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/export-note.ts'), 'utf8')).replace(/^export /gm, ''); }
 function item(left, top, width, height) { return { box: { left, top, width, height } }; }
+// The real Stop: use-vectorizer's cancel() on the panel's own state and host queue.
+function realCancel(p) {
+  const src = noteLib() + '\n' + stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-vectorizer.ts'), 'utf8'))
+    .replace(/^import .*;\s*$/gm, '').replace('export function useVectorizer', 'function useVectorizer') + '\nmodule.exports = useVectorizer();';
+  const m = { exports: {} };
+  vm.runInNewContext(src, {
+    module: m, window: {}, console, Date, setTimeout: later, clearTimeout() {},
+    useCore: () => ({ actions: p.actions }), useHost: () => ({ evalJsx: p.evalJsx, parseResult: (s) => JSON.parse(s), friendlyError: (s) => s }),
+    useRef: (current) => ({ current }), useMemo: (fn) => fn(), useCallback: (fn) => fn, useEffect() {},
+    hostBridge: { hostOk: false }, newKeeper: () => ({}), recordBugReport: (stage, code) => p.reports.push({ stage, code }),
+  });
+  return m.exports.cancel;
+}
+// Runs queued callbacks one by one until done() is true (for runs that would otherwise retry forever).
+function stepUntil(done, limit = 500) {
+  for (let n = 0; !done(); n++) {
+    if (n > limit || !timers.length) throw Error('condition not reached');
+    const [fn, ms] = timers.shift();
+    if (onTimer) onTimer(ms);
+    fn();
+  }
+}
 function run(p) { p.hook.vectorize(); flush(); }
 function summary(p) { return p.history.filter((v) => v.name === 'art.ai').at(-1); }
 
@@ -242,23 +276,240 @@ for (const warm of [false, true]) {
   console.log('ok a Stop during the export still closes the temp document');
 }
 
+for (const warm of [false, true]) {
+  // Brief C (speed idea 5): prepareBatch tags every item but exports only the first PNG; the first
+  // upload starts before the other PNGs are exported, one at a time, into the same temp document.
+  const sel = [item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)];
+  const h = host(sel);
+  let p;
+  p = panel(h, { workers: 1, warm, onSend: () => p.hostCalls.push('POST /run') });
+  run(p);
+  const calls = p.hostCalls;
+  assert.equal(calls[0], 'VB.prepareBatch(1700, 1)');
+  const firstUpload = calls.findIndex((c) => c === 'POST /run' || c.startsWith("VB.agentStart('run'"));
+  const exports = calls.map((c, i) => c.startsWith('VB.exportBatchItem(') ? i : -1).filter((i) => i >= 0);
+  assert.equal(exports.length, 2, 'items 2 and 3 are exported by the panel: ' + calls.join(' | '));
+  assert(firstUpload >= 0 && firstUpload < exports[exports.length - 1], 'the first upload starts before the last export: ' + calls.join(' | '));
+  for (const [k, i] of exports.entries()) assert.match(calls[i], new RegExp('^VB\\.exportBatchItem\\(' + (k + 1) + ', 1700, "\\d+", true\\)$'));
+  // One temp document for the whole batch, closed once after the last export; the user's document is active again.
+  assert.deepEqual([h.stats.adds, h.stats.closes, h.stats.itemsBeforeDuplicate], [1, 1, [0, 0, 0]]);
+  const closeAt = calls.findIndex((c) => c.startsWith('VB.closeBatchTempDoc'));
+  assert(closeAt > exports[1] && calls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length === 1, 'closed once, after the last export');
+  assert.deepEqual([h.app.documents.length, h.app.activeDocument], [1, h.doc]);
+  // Placement keeps the VB_BATCH index, the per-item bounds and hide-original; every item has its own PNG.
+  assert.deepEqual(p.placements.map((v) => v.batchIndex), [0, 1, 2]);
+  assert.deepEqual(p.placements.map((v) => JSON.stringify(v.union)), sel.map((it) => JSON.stringify(it.box)));
+  assert(p.placements.every((v) => v.hideOriginal === true && v.docFullName === h.doc.fullName));
+  assert.equal(p.logs.filter((m) => /^PERF item=\d+ /.test(m)).length, 3);
+  assert.equal(summary(p).success, true);
+  assert(p.logs.some((m) => /^PERF batch-export items=3 wall=\d+ avg: export=\d+/.test(m)), p.logs.join('\n'));
+  console.log('ok overlap: the first upload starts before the last export ends; one temp document (' + (warm ? 'Warm Chrome' : 'one-shot') + ')');
+}
+
+{
+  // Host side: exportBatchItem(..., keepTemp) reuses the batch's temp document, leaves it empty and
+  // open, and hands the user's document back (one switch back per item).
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)]);
+  const prep = JSON.parse(h.VB.prepareBatch(1700, 1));
+  assert.deepEqual([prep.ok, prep.count, prep.exported, prep.pngPaths.length, prep.items.map((it) => !!it.pngPath)], [true, 3, 1, 1, [true, false, false]]);
+  for (const i of [1, 2]) {
+    const r = JSON.parse(h.VB.exportBatchItem(i, 1700, prep.jobId, true));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert(r.pngPath.endsWith('/vectorizer_export_batch_' + prep.jobId + '_' + i + '.png'), r.pngPath); // per job + index
+    for (const k of ['prepMs', 'duplicateMs', 'activateMs', 'fitMs', 'exportMs', 'clearMs', 'reactivateMs', 'totalMs']) assert.equal(typeof r.exportSteps[k], 'number', k);
+    assert.equal(r.exportSteps.addMs, undefined, 'no new temp document');
+    assert.deepEqual([h.app.documents.length, h.app.activeDocument], [2, h.doc]);
+  }
+  assert.deepEqual([h.stats.adds, h.stats.closes, h.stats.userActivations], [1, 0, 3]);
+  assert.deepEqual(JSON.parse(h.VB.closeBatchTempDoc()).closed, true);
+  // Another batch's jobId, or the user on another document: refused, nothing exported.
+  assert.equal(JSON.parse(h.VB.exportBatchItem(1, 1700, 'other', true)).error, 'batchChanged');
+  const other = { name: 'b.ai', fullName: 'C:/b.ai', pageItems: [] };
+  h.app.documents.push(other); h.app.activeDocument = other;
+  assert.equal(JSON.parse(h.VB.exportBatchItem(1, 1700, prep.jobId, true)).error, 'docChanged');
+  assert.equal(h.stats.adds, 1);
+  // Without keepTemp it is the old one-off export: its own temp document, closed at once.
+  const h2 = host([item(1, 20, 10, 10)]);
+  const p2 = JSON.parse(h2.VB.prepareBatch(1700));
+  JSON.parse(h2.VB.closeBatchTempDoc());
+  assert.equal(JSON.parse(h2.VB.exportBatchItem(0, 1700, p2.jobId)).ok, true);
+  assert.deepEqual([h2.stats.adds, h2.stats.closes, h2.app.documents.length], [2, 2, 1]);
+  console.log('ok exportBatchItem keepTemp reuses the one temp document; batchChanged and docChanged are refused');
+}
+
+{
+  // Stop during the overlap: item 1 is uploading and item 2's export is still in the host queue.
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)]);
+  const p = panel(h, { workers: 1, deferExport: true, deferPlace: true });
+  run(p);
+  const b = p.live.batch;
+  assert.equal(p.pendingExport.length, 1, 'item 2 is exporting');
+  assert.equal(p.launches.length, 1, 'item 1 was uploaded first');
+  assert.equal(b.tempDocOpen, true, 'the temp document is open, so Stop closes it');
+  assert(b.jobs[0].statusPath, "Stop's agentStopAll scope covers the running job");
+  const placedBefore = p.placements.length;
+  realCancel(p)();
+  // The export already in the host queue runs before the calls Stop just queued.
+  p.pendingExport.shift()();
+  flush();
+  assert.equal(p.live.batch, null);
+  assert.equal(p.live.status, 'statusBatchCancelled');
+  const stop = p.hostCalls.find((c) => c.startsWith('VB.agentStopAll'));
+  assert(stop && /agent-status-1-0/.test(decodeURIComponent(stop)), 'Stop cancels the running job: ' + stop);
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length, 1, "Stop's close, once");
+  assert(p.hostCalls.some((c) => c.startsWith('VB.restoreBatchNotes')));
+  p.pendingPlace.splice(0).forEach((f) => f());
+  flush();
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.exportBatchItem(')).length, 1, 'no export after the Stop');
+  assert.equal(p.launches.length, 1, 'nothing else is uploaded');
+  assert.deepEqual([h.app.documents.length, h.app.activeDocument], [1, h.doc], 'the temp document is closed');
+  assert.equal(p.placements.length, placedBefore, 'no placement starts after the Stop');
+  console.log('ok a Stop during the overlap ends the exports and the uploads and closes the temp document');
+}
+
+for (const [label, onExport] of [
+  ['exportFailed', () => () => '{"ok":false,"error":"exportFailed"}'],
+  // Another prepareBatch replaced this batch in the host (another panel window).
+  ['batchChanged', (h) => () => { h.VB._batch = Object.assign({}, h.VB._batch, { jobId: 'other' }); }],
+]) {
+  // A failed export during the overlap ends the whole batch as before: running jobs stopped, no more
+  // uploads or exports, temp doc closed, notes restored, the export error shown.
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)]);
+  const hook = onExport(h);
+  let n = 0;
+  const p = panel(h, { workers: 1, deferPlace: true, onExport: () => (++n === 2 ? hook() : undefined) });
+  run(p);
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.exportBatchItem(')).length, 2, 'no export after the failure');
+  assert.equal(p.live.batch, null);
+  assert.deepEqual([p.live.busy, p.live.waiting], [false, false]);
+  assert.equal(p.live.status, 'statusExportFailed ' + label);
+  assert.deepEqual(p.history.filter((v) => v.type === 'exportFailed').map((v) => [v.name, v.detail]), [['#3', label]]);
+  assert.deepEqual(p.reports, [{ stage: 'export', code: 'failed' }]);
+  const stop = p.hostCalls.find((c) => c.startsWith('VB.agentStopAll'));
+  assert(stop && /agent-status-1-0/.test(decodeURIComponent(stop)), 'the running jobs are stopped: ' + stop);
+  assert(p.hostCalls.some((c) => c.startsWith('VB.restoreBatchNotes')));
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length, 1);
+  assert.equal(h.app.documents.filter((d) => d !== h.doc && d.name !== 'b.ai').length, 0, 'the temp document is closed');
+  const placed = p.placements.length;
+  p.pendingPlace.splice(0).forEach((f) => f());
+  flush();
+  assert.equal(p.launches.length, 1, 'item 1 was uploaded (one-shot keeps its slot until placed), items 2 and 3 never');
+  assert.equal(p.placements.length, placed, 'no placement starts after the abort');
+  assert.equal(p.live.batch, null, 'a late placement reply does not bring the batch back');
+  assert.equal(p.events.filter((e) => e.name === 'batch:finished').length, 1);
+  console.log('ok a failed export during the overlap (' + label + ') aborts the whole batch');
+}
+
+{
+  // Review fix: a document switch mid-export pauses the exports (retry every 1 s, the placement's
+  // "switch back" line) instead of aborting; back on the source document, the batch finishes.
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)]);
+  const other = { name: 'b.ai', fullName: 'C:/b.ai', pageItems: [] };
+  const retries = [];
+  let n = 0, p, details = [];
+  p = panel(h, { workers: 1, onExport: () => {
+    n++;
+    if (n === 2) { h.app.documents.push(other); h.app.activeDocument = other; } // the user switches
+    if (n === 3) details.push(p.live.detail);
+    if (n === 4) h.app.activeDocument = h.doc; // and comes back
+  } });
+  onTimer = (ms) => { if (ms === 1000) retries.push(ms); };
+  try { run(p); } finally { onTimer = null; }
+  assert.equal(n, 4, 'items 2 and 3 exported, item 3 tried twice more');
+  assert.equal(retries.length, 2, 'retried every 1 s');
+  assert.deepEqual(details, ['switchDoc art.ai'], 'the switch-back line while paused');
+  assert(p.logs.some((m) => /^Batch export paused at item 3: switch back to art\.ai\.$/.test(m)), p.logs.join('\n'));
+  assert(p.logs.includes('Batch export resumed at item 3.'));
+  assert.deepEqual(p.placements.map((v) => v.batchIndex), [0, 1, 2], 'every item placed');
+  assert.equal(summary(p).success, true);
+  assert.deepEqual([p.reports, p.history.filter((v) => v.type === 'exportFailed')], [[], []]);
+  assert.deepEqual([h.stats.adds, h.app.documents.filter((d) => d !== h.doc && d !== other).length], [1, 0], 'one temp document, closed at the end');
+  console.log('ok a document switch during the overlap pauses the exports, then they resume and every item is placed');
+}
+
+{
+  // A click on the Untitled temp tab: the batch's own temp document in front still counts as the source.
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)]);
+  let n = 0;
+  const p = panel(h, { workers: 1, onExport: () => { if (++n === 2) h.app.activeDocument = h.app.documents[1]; } });
+  run(p);
+  assert.equal(n, 2, 'no retry');
+  assert(!p.logs.some((m) => /paused/.test(m)));
+  assert.equal(summary(p).success, true);
+  assert.deepEqual([h.app.documents.length, h.app.activeDocument], [1, h.doc], 'the user document is in front again; the temp one closed');
+  console.log('ok the temp document in front does not pause the export');
+}
+
+{
+  // Stop while the exports wait for the user: the real cancel ends the retries, the jobs and the temp doc.
+  const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15), item(90, 10, 20, 5)]);
+  const other = { name: 'b.ai', fullName: 'C:/b.ai', pageItems: [] };
+  let n = 0;
+  const p = panel(h, { workers: 1, deferPlace: true, onExport: () => { if (++n === 2) { h.app.documents.push(other); h.app.activeDocument = other; } } });
+  p.hook.vectorize();
+  stepUntil(() => p.logs.some((m) => /^Batch export paused/.test(m)));
+  stepUntil(() => n >= 4); // a couple of retries
+  const tries = n;
+  realCancel(p)();
+  flush();
+  p.pendingPlace.splice(0).forEach((f) => f());
+  flush();
+  assert.equal(n, tries, 'no retry after the Stop');
+  assert.equal(p.live.batch, null);
+  assert.equal(p.live.status, 'statusBatchCancelled');
+  assert(p.hostCalls.some((c) => c.startsWith('VB.agentStopAll')), 'the running job is stopped');
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length, 1);
+  assert.equal(h.app.documents.filter((d) => d !== h.doc && d !== other).length, 0, 'the temp document is closed');
+  assert.equal(p.launches.length, 1, 'item 1 only');
+  assert.deepEqual(p.reports.map((r) => r.stage), ['cancellation'], 'a Stop, not an export failure');
+  console.log('ok a Stop while the exports are paused cancels cleanly');
+}
+
 {
   // Dynamic workers: the pure rules in batch-workers.ts.
   const wl = { exports: {} };
   vm.runInNewContext(stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/batch-workers.ts'), 'utf8')).replace(/^export /gm, '') +
     '\nmodule.exports = { workerCap, rampWorkers, isSiteBusy, staggerWait, STAGGER_MS, SLOW_ITEM_MS, RAMP_MAX };', { module: wl, String, Math, parseInt, isFinite });
   const { workerCap, rampWorkers, isSiteBusy, staggerWait, STAGGER_MS, SLOW_ITEM_MS, RAMP_MAX } = wl.exports;
-  assert.deepEqual([STAGGER_MS, SLOW_ITEM_MS, RAMP_MAX], [1500, 20000, 3]);
-  assert.deepEqual([1, 4, 5, 7, 8, 30].map((n) => rampWorkers(n, 3).n), [1, 1, 2, 2, 3, 3]);
-  assert.deepEqual([rampWorkers(30, 3).reason, rampWorkers(3, 1).reason], ['ramp', 'ramp']);
-  assert.deepEqual([rampWorkers(8, 2), rampWorkers(5, 1)].map((r) => r.n + ':' + r.reason), ['2:cap', '1:cap']);
-  assert.deepEqual([4, 3, 2, 1, 0, 'x', undefined, '2'].map(workerCap), [3, 3, 2, 1, 1, 1, 1, 2]);
+  // RAMP_MAX is 2 for now (user decision after the 16:18 stall): 5+ images use 2 workers, never 3.
+  assert.deepEqual([STAGGER_MS, SLOW_ITEM_MS, RAMP_MAX], [1500, 20000, 2]);
+  assert.deepEqual([1, 4, 5, 7, 8, 30].map((n) => rampWorkers(n, 4).n), [1, 1, 2, 2, 2, 2]);
+  assert.deepEqual([rampWorkers(30, 2).reason, rampWorkers(3, 1).reason], ['ramp', 'ramp']);
+  assert.deepEqual([rampWorkers(8, 1), rampWorkers(5, 1)].map((r) => r.n + ':' + r.reason), ['1:cap', '1:cap']);
+  assert.deepEqual([4, 3, 2, 1, 0, 'x', undefined, '2'].map(workerCap), [2, 2, 2, 1, 1, 1, 1, 2]);
   assert.equal(isSiteBusy('vectorizer.ai is busy (workers overloaded). Try again later.'), true);
   assert.equal(isSiteBusy('vectorizer.ai is not processing your image (stuck at 1%). Try again later.'), true);
   assert.equal(isSiteBusy('stuck: vectorizing (time limit)'), true);
   for (const other of ['login required', 'agent failed', 'no SVG', 'statusWarmRestartFailed', '']) assert.equal(isSiteBusy(other), false, other);
   assert.deepEqual([staggerWait(0, 5), staggerWait(1000, 1500), staggerWait(1000, 3000)], [0, 1000, 0]);
-  console.log('ok worker rules: ramp 1/2/3 at 1-4/5-7/8+, capped by the setting (max 3), busy/stall reasons, stagger');
+  console.log('ok worker rules: ramp 1/2 at 1-4/5+, capped by the setting and RAMP_MAX (2), busy/stall reasons, stagger');
+}
+
+{
+  // RAMP_MAX 2 for now: the default setting is 2 and a saved 3 (the v3 default) moves to 2 once.
+  const src = fs.readFileSync(path.join(root, 'modern-ui/src/context/core-context.tsx'), 'utf8');
+  const fn = src.slice(src.indexOf('const SETTINGS_VERSION ='), src.indexOf('const LOG_LIMIT'));
+  const m = { exports: {} };
+  vm.runInNewContext(stripTypeScriptTypes(fn) + '\nmodule.exports = { settingsUpgrade, SETTINGS_VERSION };', { module: m, parseInt, RAMP_MAX: 2 });
+  const { SETTINGS_VERSION } = m.exports;
+  const perf = () => ({ warmDaemon: true, batchWorkers: 2 });
+  const plain = (fn) => (x, d) => JSON.parse(JSON.stringify(fn(x, d))); // objects from the vm realm
+  const settingsUpgrade = plain(m.exports.settingsUpgrade);
+  assert.equal(SETTINGS_VERSION, 4);
+  assert.deepEqual(settingsUpgrade({ settingsVersion: 3, batchWorkers: 3 }, perf), { batchWorkers: 2 }, 'a saved 3 moves to 2');
+  assert.deepEqual(settingsUpgrade({ settingsVersion: 2, batchWorkers: 3 }, perf), { batchWorkers: 2 });
+  for (const kept of [{ settingsVersion: 3, batchWorkers: 1 }, { settingsVersion: 3, batchWorkers: 2 }, { settingsVersion: 3, batchWorkers: 4 }, { settingsVersion: 2, batchWorkers: 2 }, { settingsVersion: 4, batchWorkers: 3 }]) {
+    assert.deepEqual(settingsUpgrade(kept, perf), {}, JSON.stringify(kept));
+  }
+  assert.deepEqual(settingsUpgrade({ batchWorkers: 1 }, perf), perf(), 'v1 gets the perf defaults');
+  // One constant: the default and the admin seed follow RAMP_MAX; the hint names the cap.
+  assert.match(src, /warmDaemon: true,\s+batchWorkers: RAMP_MAX,/);
+  assert.match(fs.readFileSync(path.join(root, 'js/admin-config.js'), 'utf8'), /batchWorkers: 2\s/);
+  for (const loc of ['en', 'pt']) {
+    const hint = fs.readFileSync(path.join(root, 'modern-ui/src/locales/' + loc + '.ts'), 'utf8').match(/batchWorkersHint: "([^"]*)"/)[1];
+    assert(/\b2\b/.test(hint) && !/\b8\b/.test(hint), loc + ': ' + hint);
+  }
+  console.log('ok default 2 workers; a saved 3 moves to 2 (settings v4); the hint matches');
 }
 
 /* A Warm Chrome batch on a clock that only timers move. itemStatus(i, msSinceFirstPoll) gives item i's status. */
@@ -286,15 +537,36 @@ function rampBatch(n, itemStatus, extra = {}) {
 const healthy = (ms) => (t) => t < ms ? { state: 'vectorizing' } : { state: 'done', svgPath: 'C:/test/out.svg' };
 
 {
+  // Brief E review: a changed export option is told in the panel log, in EN and PT.
+  const m = { exports: {} };
+  vm.runInNewContext(noteLib() + '\nmodule.exports = { exportNote };', { module: m, String, Object });
+  const { exportNote } = m.exports;
+  const strings = (loc) => { const src = fs.readFileSync(path.join(root, 'modern-ui/src/locales/' + loc + '.ts'), 'utf8'); return (k) => { const hit = src.match(new RegExp('\\n\\s*' + k + ': "([^"]*)"')); assert(hit, loc + ' ' + k); return hit[1]; }; };
+  const en = strings('en'), pt = strings('pt');
+  assert.equal(exportNote(en, { adjusted: { 'strokes.stroke_width': { asked: '2.5', used: '3' } } }), 'Export options adjusted: stroke width 2.5 → 3');
+  assert.equal(exportNote(en, { note: 'reverted strokes.stroke_width, svg.width' }), "Export options adjusted: stroke width, svg.width kept at the site's value (the site refused it)");
+  assert.equal(exportNote(en, { note: 'general', adjusted: { 'strokes.stroke_width': { asked: '2.5', used: '3' } } }), 'Used General for this image (the site refused the Custom options)');
+  assert.equal(exportNote(pt, { adjusted: { 'strokes.stroke_width': { asked: '2.5', used: '3' } } }), 'Opções de exportação ajustadas: espessura do traço 2.5 → 3');
+  assert.equal(exportNote(pt, { note: 'general' }), 'Usada a predefinição Geral nesta imagem (o site recusou as opções personalizadas)');
+  for (const quiet of [undefined, null, {}, { preset: 'general', applied: 16, missing: [] }, 'x']) assert.equal(exportNote(en, quiet), '', JSON.stringify(quiet));
+  // In a batch: one line per image whose options changed, none for the others.
+  const changed = { 1: { note: 'general' }, 2: { adjusted: { 'strokes.stroke_width': { asked: '2.5', used: '3' } } } };
+  const { p } = rampBatch(3, (i, t) => Object.assign(healthy(1000)(t), t >= 1000 && changed[i] ? { exportApplied: changed[i] } : {}));
+  const notes = p.logs.filter((l) => /^Batch item \d+: export/.test(l));
+  assert.deepEqual(notes.sort(), ['Batch item 2: exportUsedGeneral', 'Batch item 3: exportAdjusted'], p.logs.join('\n'));
+  console.log('ok a rounded, reverted or General export option shows as one panel log line (EN/PT)');
+}
+
+{
   const { p, posts } = rampBatch(8, (i, t) => healthy(5000)(t));
-  assert(p.logs.includes('PERF workers=3 reason=ramp batch=8'), p.logs.join('\n'));
+  assert(p.logs.includes('PERF workers=2 reason=ramp batch=8'), p.logs.join('\n'));
   assert.equal(posts.length, 8);
-  assert.equal(Math.max(...posts.map((v) => v.active)), 3, 'three uploads run side by side: ' + JSON.stringify(posts));
+  assert.equal(Math.max(...posts.map((v) => v.active)), 2, 'two uploads run side by side (RAMP_MAX), never three: ' + JSON.stringify(posts));
   for (let k = 1; k < posts.length; k++) assert(posts[k].t - posts[k - 1].t >= 1500, 'uploads start 1.5 s apart: ' + JSON.stringify(posts));
   assert(!p.logs.some((m) => /reason=backoff/.test(m)));
   assert.equal(summary(p).success, true);
   assert.equal(p.placements.length, 8);
-  console.log('ok 8 images ramp to 3 workers, uploads start at least 1.5 s apart');
+  console.log('ok 8 images ramp to 2 workers (RAMP_MAX), uploads start at least 1.5 s apart');
 }
 
 {
@@ -304,11 +576,14 @@ const healthy = (ms) => (t) => t < ms ? { state: 'vectorizing' } : { state: 'don
   const five = rampBatch(5, (i, t) => healthy(5000)(t));
   assert(five.p.logs.includes('PERF workers=2 reason=ramp batch=5'));
   assert.equal(Math.max(...five.posts.map((v) => v.active)), 2);
-  const capped = rampBatch(8, (i, t) => healthy(5000)(t), { workers: 2, daemonStatus: () => ({ state: 'ready', workers: 2, port: 9999, token: 'test' }) });
-  assert(capped.p.logs.includes('PERF workers=2 reason=cap batch=8'), capped.p.logs.join('\n'));
-  assert.equal(Math.max(...capped.posts.map((v) => v.active)), 2);
-  const four4 = rampBatch(8, (i, t) => healthy(5000)(t), { workers: 4 });
-  assert(four4.p.logs.includes('PERF workers=3 reason=ramp batch=8'), 'the setting 4 still ramps to 3 at most');
+  const capped = rampBatch(8, (i, t) => healthy(5000)(t), { workers: 1, daemonStatus: () => ({ state: 'ready', workers: 1, port: 9999, token: 'test' }) });
+  assert(capped.p.logs.includes('PERF workers=1 reason=cap batch=8'), capped.p.logs.join('\n'));
+  assert.equal(Math.max(...capped.posts.map((v) => v.active)), 1);
+  for (const setting of [3, 4]) {
+    const big = rampBatch(8, (i, t) => healthy(5000)(t), { workers: setting });
+    assert(big.p.logs.includes('PERF workers=2 reason=ramp batch=8'), 'the setting ' + setting + ' still ramps to 2 at most');
+    assert.equal(Math.max(...big.posts.map((v) => v.active)), 2);
+  }
   const oneShot = panel(host(Array.from({ length: 5 }, (_, i) => item(i * 20, 20, 10, 10))), { workers: 3 });
   run(oneShot);
   assert(oneShot.logs.includes('PERF workers=1 reason=cap batch=5'), 'Warm Chrome off: one at a time');
@@ -317,25 +592,130 @@ const healthy = (ms) => (t) => t < ms ? { state: 'vectorizing' } : { state: 'don
 }
 
 for (const [cause, status] of [
-  ['slow', (i, t) => i === 0 ? healthy(25000)(t) : healthy(5000)(t)],
+  // Slow needs two items past 20 s (Brief C); busy backs off on the first. Neither stops the batch
+  // (Brief D: only a site stall does).
+  ['slow', (i, t) => i <= 1 ? healthy(25000)(t) : healthy(5000)(t)],
   ['busy', (i, t) => i === 0 ? { state: 'error', message: 'vectorizer.ai is busy (workers overloaded). Try again later.' } : healthy(5000)(t)],
-  ['stall', (i, t) => i === 0 ? { state: 'error', message: 'vectorizer.ai is not processing your image (stuck at 1%). Try again later.' } : healthy(5000)(t)],
 ]) {
   const { p, posts } = rampBatch(8, status);
-  assert(p.logs.includes('PERF workers=3 reason=ramp batch=8'));
+  assert(p.logs.includes('PERF workers=2 reason=ramp batch=8'));
   assert.deepEqual(p.logs.filter((m) => /reason=backoff/.test(m)), ['PERF workers=1 reason=backoff batch=8 cause=' + cause], p.logs.join('\n'));
   const after = posts.filter((v) => v.workers === 1);
   assert(after.length > 0, 'items were still started after the back-off');
   assert(after.every((v) => v.active === 1), 'one upload at a time after the back-off: ' + JSON.stringify(posts));
   assert.equal(posts.length, 8);
   assert.equal(p.live.batch, null, 'the batch finished');
-  console.log('ok back-off to 1 worker for the rest of the batch: ' + cause);
+  assert(!p.logs.some((m) => /^PERF batch-stalled/.test(m)) && p.live.status !== 'statusBatchStalled', cause + ' does not stop the batch');
+  assert.equal(p.placements.length, cause === 'busy' ? 7 : 8);
+  console.log('ok back-off to 1 worker for the rest of the batch, no stop: ' + cause);
+}
+
+{
+  // Brief D (user test 16:18): vectorizer.ai stops processing. The first stall stops the batch: no
+  // upload after it, the job still waiting on the site is cancelled (Warm Chrome stays up), the one
+  // already downloading is placed, the items never sent are skipped, the temp doc closes once.
+  const STALL = { state: 'error', message: 'vectorizer.ai is not processing your image (stuck at 0%). Try again later.' };
+  let stallAt = 0;
+  const { p, posts } = rampBatch(9, (i, t) => {
+    if (i === 2) { if (t < 20000) return { state: 'vectorizing' }; return STALL; }
+    if (i === 3) return { state: t < 2000 ? 'uploading' : 'vectorizing' }; // held by the site
+    if (i === 4) return t < 30000 ? { state: 'downloading' } : { state: 'done', svgPath: 'C:/test/out.svg' };
+    return healthy(3000)(t);
+  // 3 workers as in the user's 16:18 test (RAMP_MAX was 3 then), so a stalling, a held and a downloading job overlap.
+  }, { rampMax: 3, onSend: () => { if (stallAt) posts.push({ afterStall: true }); } });
+  stallAt = 1;
+  assert.equal(posts.filter((v) => v.afterStall).length, 0, 'no upload after the stall');
+  assert.equal(posts.length, 5, 'items 1-5 were sent, 6-9 never: ' + JSON.stringify(posts));
+  const stops = p.hostCalls.filter((c) => c.startsWith('VB.agentStopAll'));
+  assert.equal(stops.length, 1);
+  assert.deepEqual(JSON.parse(decodeURIComponent(JSON.parse(stops[0].slice('VB.agentStopAll ? VB.agentStopAll('.length, stops[0].indexOf(')')))))
+    .map((v) => +v.match(/-(\d+)\.json$/)[1]), [3], 'only the held job is cancelled');
+  assert(!p.hostCalls.some((c) => /daemon-stop|VB\.agentStop\(\)/.test(c)), 'Warm Chrome is not stopped');
+  assert.deepEqual(p.placements.map((v) => v.batchIndex).sort(), [0, 1, 4], 'the downloading job is still placed');
+  assert.deepEqual(p.history.filter((v) => v.type === 'batchSkipped').map((v) => [v.name, v.detail]), [['#6', 'not sent'], ['#7', 'not sent'], ['#8', 'not sent'], ['#9', 'not sent']]);
+  assert.deepEqual(p.history.filter((v) => v.type === 'batchFailed' && v.name.startsWith('#')).map((v) => v.name), ['#3', '#4']);
+  assert(p.logs.includes('PERF batch-stalled placed=3 cancelled=1 notSent=4'), p.logs.join(" | "));
+  assert.equal(p.live.status, 'statusBatchStalled');
+  assert.equal(p.live.batch, null, 'the batch finished');
+  assert(p.logs.some((m) => /^PERF batch-summary items=9 ok=3 failed=2 skipped=4 /.test(m)), 'unsent items are skipped, not failed');
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length, 1, 'temp doc closed once');
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.exportBatchItem(')).length, 8, 'every PNG was exported before the stall here');
+  console.log('ok a site stall stops a 9-item batch: held job cancelled, downloading job placed, unsent items skipped');
+}
+
+{
+  // A stall while PNGs are still exporting: no export after it, and the temp doc closes once.
+  const h = host(Array.from({ length: 4 }, (_, i) => item(i * 20, 20, 10, 10)));
+  const STALL = { state: 'error', message: 'vectorizer.ai is not processing your image (stuck at 0%). Try again later.' };
+  const p = panel(h, { workers: 1, deferExport: true, status: () => STALL });
+  p.hook.vectorize();
+  stepUntil(() => p.logs.some((m) => /stopped processing images/.test(m)));
+  assert.equal(p.pendingExport.length, 1, 'item 2 was exporting when item 1 stalled');
+  // That export was in the host queue before the stall's close: it answers first.
+  p.pendingExport.shift()();
+  flush();
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.exportBatchItem(')).length, 1, 'no export after the stall');
+  assert.equal(p.launches.length, 1);
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length, 1);
+  assert.deepEqual([h.app.documents.length, h.app.activeDocument], [1, h.doc]);
+  assert.equal(p.live.status, 'statusBatchStalled');
+  console.log('ok a site stall during the overlapped export stops the exports too');
+}
+
+{
+  // Review fix (Brief D): an export already in the host queue that fails after the stall changes
+  // nothing. No abortBatch: the downloading job is not stopped and is still placed.
+  const h = host(Array.from({ length: 5 }, (_, i) => item(i * 20, 20, 10, 10)));
+  const STALL = { state: 'error', message: 'vectorizer.ai is not processing your image (stuck at 0%). Try again later.' };
+  let n = 0, p;
+  const stalled = () => p.logs.some((m) => /stopped processing images/.test(m));
+  p = panel(h, {
+    warm: true, workers: 2, deferExport: true,
+    onExport: () => (++n === 2 ? '{"ok":false,"error":"exportFailed"}' : undefined),
+    status: (script) => {
+      const i = +script.match(/-(\d+)\.json/)[1];
+      if (i === 1) return STALL;
+      return stalled() ? { state: 'done', svgPath: 'C:/test/out.svg', time: Date.now(), viaDaemon: true } : { state: 'downloading', time: Date.now(), viaDaemon: true };
+    },
+  });
+  p.hook.vectorize();
+  stepUntil(() => p.pendingExport.length === 1);
+  p.pendingExport.shift()(); // item 2's PNG: item 2 starts, item 3's export goes into the host queue
+  stepUntil(() => p.pendingExport.length === 1 && stalled());
+  p.pendingExport.shift()(); // item 3's export, queued before the stall, now fails
+  flush();
+  assert.equal(n, 2);
+  assert(!p.hostCalls.some((c) => c.startsWith('VB.agentStopAll')), 'no job is stopped: item 1 is downloading, item 2 already failed');
+  assert.deepEqual(p.placements.map((v) => v.batchIndex), [0], 'the downloading job is placed');
+  assert.deepEqual([p.history.filter((v) => v.type === 'exportFailed').length, p.reports.filter((r) => r.stage === 'export').length], [0, 0]);
+  assert.equal(p.live.status, 'statusBatchStalled');
+  assert(p.logs.includes('PERF batch-stalled placed=1 cancelled=0 notSent=3'), p.logs.join(' | '));
+  assert.equal(p.hostCalls.filter((c) => c.startsWith('VB.closeBatchTempDoc')).length, 1);
+  assert.deepEqual([h.app.documents.length, h.app.activeDocument], [1, h.doc]);
+  // The stalled status names placed, failed and not sent, in both languages.
+  for (const loc of ['en', 'pt']) assert.match(fs.readFileSync(path.join(root, 'modern-ui/src/locales/' + loc + '.ts'), 'utf8'), /statusBatchStalled: ".*\{ok\}\/\{n\}.*\{failed\}.*\{notSent\}/);
+  console.log('ok an export that fails after the stall does not abort the batch; the download is still placed');
+}
+
+{
+  // One complex image (49 s, as in the user's tests) is not a slow site: the batch keeps its workers.
+  const { p, posts } = rampBatch(8, (i, t) => i === 0 ? healthy(49000)(t) : healthy(8000)(t));
+  assert(!p.logs.some((m) => /reason=backoff/.test(m)), p.logs.join('\n'));
+  assert(posts.every((v) => v.workers === 2) && Math.max(...posts.slice(2).map((v) => v.active)) === 2, 'still 2 uploads side by side: ' + JSON.stringify(posts));
+  assert.equal(p.live.batch, null, 'the batch finished');
+  // A second slow item backs off; it counts once however often it is polled past 20 s.
+  const two = rampBatch(8, (i, t) => i === 0 || i === 4 ? healthy(30000)(t) : healthy(5000)(t));
+  assert.deepEqual(two.p.logs.filter((m) => /reason=backoff/.test(m)), ['PERF workers=1 reason=backoff batch=8 cause=slow'], two.p.logs.join('\n'));
+  const once = rampBatch(5, (i, t) => i === 0 ? healthy(60000)(t) : healthy(1000)(t));
+  assert(once.p.logs.includes('PERF workers=2 reason=ramp batch=5'));
+  assert(!once.p.logs.some((m) => /reason=backoff/.test(m)), 'a single item polled many times past 20 s counts once');
+  console.log('ok slow backs off only after 2 slow items in the batch (one 49 s image keeps 2 workers)');
 }
 
 {
   // Warm Chrome stays smaller than the cap (ctl kept it when a resize failed): the batch goes on with it.
   const { p, posts } = rampBatch(8, (i, t) => healthy(3000)(t), { daemonStatus: () => ({ state: 'ready', workers: 1, port: 9999, token: 'test' }) });
-  assert(p.logs.includes('Warm Chrome kept 1 workers (wanted 3); continuing with them.'), p.logs.join('\n'));
+  assert(p.logs.includes('Warm Chrome kept 1 workers (wanted 2); continuing with them.'), p.logs.join('\n'));
   assert(!p.logs.some((m) => /not ready in 20s/.test(m)), 'no 20 s wait and no per-item fallback');
   assert.equal(p.daemonStarts(), 1, 'one start (resize) request');
   assert.equal(posts.length, 8);
@@ -565,7 +945,7 @@ for (const [label, stuck, detail] of [
   // One reused temp document: created on the first item; its close is deferred (closeBatchTempDoc).
   assert.deepEqual(prep.items.map((it) => [typeof it.exportSteps.addMs, typeof it.exportSteps.closeMs, typeof it.exportSteps.reactivateMs]),
     [['number', 'undefined', 'undefined'], ['undefined', 'undefined', 'number']]);
-  assert.deepEqual(Object.keys(prep).sort(), ['count', 'docFullName', 'docName', 'items', 'jobId', 'ok', 'pngPaths'], 'prepareBatch keeps its fields');
+  assert.deepEqual(Object.keys(prep).sort(), ['count', 'docFullName', 'docName', 'exported', 'items', 'jobId', 'ok', 'pngPaths'], 'prepareBatch keeps its fields (+ exported)');
   const withT = panel(host([item(1, 20, 10, 10), item(50, 80, 15, 15)]), {
     warm: true,
     status: () => ({ state: 'done', svgPath: 'C:/test/out.svg', time: Date.now(), elapsedMs: 9000, warm: true, viaDaemon: true,
@@ -573,10 +953,14 @@ for (const [label, stuck, detail] of [
   });
   run(withT);
   const start = withT.logs.find((m) => /^PERF batch-start /.test(m));
-  assert.match(start, /^PERF batch-start items=2 workers=1 export=\d+ perItem=\d+ avg: export=\d+ export\.tag=\d+ export\.prep=\d+ export\.add=\d+ export\.duplicate=\d+ export\.activate=\d+ export\.fit=\d+ export\.png=\d+ export\.clear=\d+ export\.reactivate=\d+$/);
+  // Brief C: batch-start is logged when the first upload starts; prepareBatch exported the first PNG only.
+  assert.match(start, /^PERF batch-start items=2 workers=1 firstUpload=\d+ export=\d+ first: export=\d+ export\.tag=\d+ export\.prep=\d+ export\.add=\d+ export\.duplicate=\d+ export\.activate=\d+ export\.fit=\d+ export\.png=\d+ export\.clear=\d+ export\.reactivate=\d+$/);
+  assert.match(withT.logs.find((m) => /^PERF batch-export /.test(m)), /^PERF batch-export items=2 wall=\d+ avg: export=\d+ export\.tag=\d+ export\.prep=\d+ .*export\.png=\d+ .*export\.reactivate=\d+$/);
+  // Item 2 was exported during the overlap and still logs its own export steps.
+  assert.match(withT.logs.find((m) => /^PERF item=2 /.test(m)), /^PERF item=2 mode=warm total=\d+ export=\d+ export\.prep=\d+ export\.duplicate=\d+ export\.activate=\d+ export\.fit=\d+ export\.png=\d+ export\.clear=\d+ export\.reactivate=\d+ send=/);
   assert(withT.logs.some((m) => /^PERF batch-tempclose ms=\d+$/.test(m)), 'the deferred close has its own PERF line');
   const line = withT.logs.find((m) => /^PERF item=1 /.test(m));
-  assert.match(line, /^PERF item=1 mode=warm total=\d+ export=\d+ export\.tag=\d+ .* export\.clear=\d+ send=\d+ wait=\d+ agent=9000 agent\.load=1200 agent\.upload=300 agent\.sizecheck=40 agent\.vectorize=6000 agent\.download=500 poll=\d+ place=\d+ resultpage=\/->\/images\/x$/);
+  assert.match(line, /^PERF item=1 mode=warm total=\d+ export=\d+ export\.tag=\d+ .* export\.clear=\d+ export\.reactivate=\d+ send=\d+ wait=\d+ agent=9000 agent\.load=1200 agent\.upload=300 agent\.sizecheck=40 agent\.vectorize=6000 agent\.download=500 poll=\d+ place=\d+ resultpage=\/->\/images\/x$/);
   const sum = withT.logs.find((m) => /^PERF batch-summary /.test(m));
   assert.match(sum, /^PERF batch-summary items=2 ok=2 failed=0 skipped=0 workers=1 wall=\d+ avg: .*agent\.vectorize=6000.* slowest=agent\.vectorize:6000$/);
   // Absent fields: an older host (no exportSteps) and an older one-shot agent (no timings).
@@ -585,7 +969,7 @@ for (const [label, stuck, detail] of [
   oldHost.VB.prepareBatch = (n) => { const r = JSON.parse(realPrepare(n)); r.items.forEach((it) => delete it.exportSteps); return JSON.stringify(r); };
   const without = panel(oldHost);
   run(without);
-  assert.match(without.logs.find((m) => /^PERF batch-start /.test(m)), /^PERF batch-start items=1 workers=1 export=\d+ perItem=\d+$/);
+  assert.match(without.logs.find((m) => /^PERF batch-start /.test(m)), /^PERF batch-start items=1 workers=1 firstUpload=\d+ export=\d+$/);
   assert.match(without.logs.find((m) => /^PERF item=1 /.test(m)), /^PERF item=1 mode=oneshot total=\d+ send=\d+ poll=\d+ place=\d+$/);
   assert.match(without.logs.find((m) => /^PERF batch-summary /.test(m)), /^PERF batch-summary items=1 ok=1 failed=0 skipped=0 workers=1 wall=\d+ avg: send=\d+ poll=\d+ place=\d+ slowest=\w+:\d+$/);
   assert.equal(summary(without).success, true);
@@ -788,7 +1172,7 @@ for (const warm of [false, true]) {
 (async () => {
   const os = require('node:os');
   const { EventEmitter } = require('node:events');
-  const { runJob, downloadHandler, DOWNLOAD_PATTERN, PROGRESS_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, BUSY_PROBE, BUSY_MESSAGE, stalledRead, SITE_STALL_MS, PARK_MAX_MS } = require(path.join(root, 'agent/vectorizer/job.js'));
+  const { runJob, downloadHandler, DOWNLOAD_PATTERN, CLICK_DOWNLOAD, matchesDownload, PROGRESS_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, BUSY_PROBE, BUSY_MESSAGE, stalledRead, SITE_STALL_MS, PARK_MAX_MS } = require(path.join(root, 'agent/vectorizer/job.js'));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-download-'));
   // A PNG header (signature + IHDR) is all the agent reads before upload.
   const pngHeader = (w, h) => {
@@ -824,7 +1208,10 @@ for (const warm of [false, true]) {
   function fakeRun(ev, body, host = 'https://vectorizer.ai', opts = {}) {
     const client = new EventEmitter();
     client.calls = [];
-    client.send = async (method) => { client.calls.push(method); return method === 'Fetch.getResponseBody' ? body : {}; };
+    client.params = [];
+    client.send = async (method, params) => { client.calls.push(method); client.params.push([method, params]); return method === 'Fetch.getResponseBody' ? (typeof body === 'function' ? body(params) : body) : {}; };
+    // The download: one paused event, or several in order (a redirect, then the file).
+    const emitDownload = () => [].concat(ev).forEach((e, i) => setTimeout(() => client.emit('Fetch.requestPaused', e), i * 30));
     client.detach = () => {};
     let url = opts.startUrl || 'about:blank';
     const gotos = [];
@@ -853,8 +1240,18 @@ for (const warm of [false, true]) {
       // The login watcher only fires if the page really moved.
       waitForFunction: () => new Promise(() => {}),
       isClosed: () => !!opts.closed,
-      evaluate: async (fn) => {
+      evaluate: async (fn, ...args) => {
         const src = String(fn);
+        /* opts.exportPage: a fake Download form (fakeExportPage). The real in-page code runs
+           against it: the option writes, the form check and the click. */
+        if (opts.exportPage) {
+          const xp = opts.exportPage;
+          xp.onSubmit = emitDownload; xp.calls = client.calls;
+          const inPage = (f) => { const saved = [global.document, global.location]; global.document = xp.document; global.location = { href: url, pathname: new URL(url).pathname }; try { return f(); } finally { [global.document, global.location] = saved; } };
+          if (src.includes('applyWritesInPage')) { client.calls.push('apply'); return inPage(() => (0, eval)(src)); }
+          if (src.includes('formStateInPage')) { client.calls.push('form'); return inPage(() => fn()); }
+          if (fn === CLICK_DOWNLOAD) { client.calls.push(args[0] ? 'reclick' : 'click'); return inPage(() => fn(args[0])); }
+        }
         const live = () => withDom(dom, new URL(url).pathname, fn);
         if (fn === PROGRESS_PROBE) {
           if (opts.stopAfter && Date.now() - t0 >= opts.stopAfter) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 })); // Stop pressed
@@ -885,7 +1282,7 @@ for (const warm of [false, true]) {
           if (opts.cancelAtResult) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 })); // Stop pressed
           return '/images/abc123';
         }
-        if (src.includes('btn.click()')) { setImmediate(() => client.emit('Fetch.requestPaused', ev)); return undefined; }
+        if (src.includes('btn.click()')) { client.calls.push('click'); setImmediate(emitDownload); return undefined; }
         return { ready: true, href: url };
       },
     };
@@ -894,8 +1291,8 @@ for (const warm of [false, true]) {
     if (opts.cancelledBefore) fs.writeFileSync(statusPath, JSON.stringify({ state: 'cancelled', time: 1 }));
     const t0 = Date.now();
     return runJob({ png: opts.png || png, out: outDir, profile: temp, statusPath, work: path.join(temp, 'none'), browser: {}, page,
-      exportOptions: opts.exportOptions, debug: opts.debug, slowDiagMs: opts.slowDiagMs, stallMs: opts.stallMs, reuse: opts.reuse, parkedAt: opts.parkedAt })
-      .then(result => ({ result, calls: client.calls, gotos, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')), svgs: fs.readdirSync(outDir).filter((n) => n.endsWith('.svg')) }));
+      exportOptions: opts.exportOptions, debug: opts.debug, slowDiagMs: opts.slowDiagMs, reclickMs: opts.reclickMs, downloadWaitMs: opts.downloadWaitMs, stallMs: opts.stallMs, reuse: opts.reuse, parkedAt: opts.parkedAt })
+      .then(result => ({ result, calls: client.calls, params: client.params, gotos, status: JSON.parse(fs.readFileSync(statusPath, 'utf8')), svgs: fs.readdirSync(outDir).filter((n) => n.endsWith('.svg')) }));
   }
 
   try {
@@ -1104,6 +1501,189 @@ for (const warm of [false, true]) {
     assert.equal(ptLogin.result.state, 'loginRequired', JSON.stringify(ptLogin.result));
     assert(!ptLogin.calls.includes('Fetch.fulfillRequest'));
     console.log('ok pt.vectorizer.ai download is captured and its 303 to /pricing ends as loginRequired');
+
+    /* A fake vectorizer.ai Download form, shaped like the export page the options code expects
+       (fields named after the API parameters, a.k.a. export-options.js). Its button behaves like a
+       browser's: a disabled button or an invalid form sends nothing. The stroke width input is
+       React-like: a plain `.value =` is swallowed, only the native setter reaches the DOM. */
+    function fakeExportPage(spec = {}) {
+      const xp = { calls: [], onSubmit: () => {}, ignore: spec.ignoreClicks || 0 };
+      const fields = [];
+      class El {
+        constructor(o) { Object.assign(this, { tagName: 'INPUT', type: 'text', name: '', checked: false, disabled: false, required: false, attrs: {}, shown: true }, o); this._value = o.value == null ? '' : String(o.value); }
+        getAttribute(a) { return a in this.attrs ? this.attrs[a] : null; }
+        getClientRects() { return this.shown ? [1] : []; }
+        dispatchEvent() { return true; }
+        get willValidate() { return !this.disabled && this.tagName !== 'BUTTON'; }
+        get validity() {
+          const v = this._value, n = parseFloat(v), a = this.attrs;
+          if (this.required && v === '') return { valid: false, why: 'required' };
+          if (this.type === 'number' && v !== '') {
+            const min = parseFloat(a.min), max = parseFloat(a.max), step = a.step === 'any' ? null : (a.step ? parseFloat(a.step) : 1);
+            if (!isFinite(n) || (isFinite(min) && n < min) || (isFinite(max) && n > max)) return { valid: false, why: 'range' };
+            if (step) { const k = (n - (isFinite(min) ? min : 0)) / step; if (Math.abs(k - Math.round(k)) > 1e-9) return { valid: false, why: 'step' }; }
+          }
+          if (a.pattern && v !== '' && !new RegExp('^(?:' + a.pattern + ')$').test(v)) return { valid: false, why: 'pattern' };
+          return { valid: true };
+        }
+        get validationMessage() { const r = this.validity; return r.valid ? '' : 'Invalid value (' + r.why + ').'; }
+        click() {
+          if (this.tagName === 'BUTTON') return xp.clickButton(this);
+          if (this.type === 'radio') { if (this.checked) return; fields.forEach((f) => { if (f.name === this.name) f.checked = false; }); this.checked = true; }
+          else if (this.type === 'checkbox') this.checked = !this.checked;
+          if (this.onChange) this.onChange(this);
+          if (spec.disableFor) { button.disabled = true; setTimeout(() => { button.disabled = false; }, spec.disableFor); }
+        }
+      }
+      Object.defineProperty(El.prototype, 'value', { get() { return this._value; }, set(v) { this._value = String(v); }, configurable: true });
+      const radios = (name, values, on) => values.forEach((v) => fields.push(new El({ type: 'radio', name, value: v, checked: v === on })));
+      const box = (name, on, o) => { const el = new El(Object.assign({ type: 'checkbox', name, checked: on }, o)); fields.push(el); return el; };
+      radios('file_format', ['svg', 'pdf'], 'svg');
+      radios('ui.svg_version_mode', ['svg_1_1', 'svg_1_0', 'svg_tiny_1_2', 'adobe'], 'svg_1_1');
+      const width = new El({ type: 'number', name: 'svg.width', shown: false, attrs: { min: '1' } });
+      box('svg.fixed_size', false, { onChange: (b) => { width.required = b.checked; width.shown = b.checked; } });
+      fields.push(width);
+      radios('draw_style', ['fill_shapes', 'stroke_shapes', 'stroke_edges'], 'fill_shapes');
+      radios('shape_stacking', ['cutouts', 'stacked'], 'cutouts');
+      radios('group_by', ['none', 'color', 'parent', 'layer'], 'none');
+      box('gap_filler.enabled', true);
+      box('output.parameterized_shapes.flatten', false);
+      ['cubic_bezier', 'quadratic_bezier', 'circular_arc', 'elliptical_arc'].forEach((c) => box('curves.allowed.' + c, true));
+      radios('curves.line_fit_tolerance', ['0.3', '0.1', '0.03', '0.01'], '0.1');
+      box('output.strokes.non_scaling_stroke', true);
+      const stroke = new El(Object.assign({ name: 'strokes.stroke_width', value: '1' }, spec.stroke || { type: 'number', attrs: { min: '0', max: '5' } }));
+      Object.defineProperty(stroke, 'value', { get() { return this._value; }, set() { /* React keeps its own value */ }, configurable: true });
+      fields.push(stroke);
+      box('gap_filler.non_scaling_stroke', true);
+      const form = { elements: fields, getAttribute: (a) => ({ method: 'get', action: '/images/abc123/download' })[a] || null, requestSubmit: () => { xp.calls.push('requestSubmit'); xp.submit(); } };
+      const button = new El({ tagName: 'BUTTON', type: 'submit', name: '' });
+      fields.forEach((f) => { f.form = form; }); button.form = form;
+      button.closest = () => form;
+      xp.submit = () => { if (fields.some((f) => f.willValidate && !f.validity.valid)) { xp.calls.push('blocked'); return; } xp.calls.push('submitted'); xp.onSubmit(); };
+      xp.clickButton = (b) => { xp.calls.push(b.disabled ? 'domClick-disabled' : 'domClick'); if (b.disabled) return; if (xp.ignore > 0) { xp.ignore--; return; } xp.submit(); };
+      xp.document = {
+        getElementsByName: (n) => fields.filter((f) => f.name === n),
+        querySelector: (sel) => sel === 'button.export_download_button' ? button : null,
+        querySelectorAll: () => fields,
+      };
+      xp.field = (n) => fields.filter((f) => f.name === n && (f.type !== 'radio' || f.checked))[0];
+      return xp;
+    }
+    const svgOk = () => [paused(200, { 'Content-Type': 'image/svg+xml' }), { body: svg, base64Encoded: false }];
+    const vxCustom = (o) => { const f = path.join(temp, 'vx-' + Math.random().toString(36).slice(2) + '.json'); fs.writeFileSync(f, JSON.stringify(Object.assign({ preset: 'custom' }, o))); return f; };
+
+    // General on a page already set that way: one write pass, then the click, nothing in between (as before).
+    const general = fakeExportPage();
+    const gen = await fakeRun(...svgOk(), undefined, { exportPage: general, exportOptions: vxCustom({ preset: 'general' }) });
+    assert.equal(gen.result.state, 'done', JSON.stringify(gen.result));
+    const genSteps = gen.calls.filter((c) => /^(apply|form|click|reclick)$/.test(c));
+    assert.deepEqual(genSteps, ['apply', 'click'], 'General: no form wait or check, one click: ' + genSteps.join(','));
+    assert.equal(gen.status.exportApplied.changed, undefined);
+    assert.equal(gen.status.exportApplied.note, undefined);
+    console.log('ok General on a General page: apply then click, no extra wait, check or click');
+
+    // An off-step stroke width (2.5 in a step-1 number field) is rounded to the field's step: the form stays valid.
+    const rounded = fakeExportPage();
+    const rnd = await fakeRun(...svgOk(), undefined, { exportPage: rounded, exportOptions: vxCustom({ draw: 'stroke_shapes', strokeWidth: 2.5 }) });
+    assert.equal(rnd.result.state, 'done', JSON.stringify(rnd.result));
+    assert.equal(rounded.field('strokes.stroke_width')._value, '3', 'the native setter reached the React-like input');
+    assert.deepEqual(rnd.status.exportApplied.adjusted, { 'strokes.stroke_width': { asked: '2.5', used: '3' } });
+    assert.equal(rounded.field('draw_style').value, 'stroke_shapes');
+    assert(!rnd.calls.includes('blocked') && rnd.calls.filter((c) => c === 'click').length === 1, rnd.calls.join(','));
+    // The same width in a 0.5-step field is already valid and kept as asked.
+    const half = fakeExportPage({ stroke: { type: 'number', attrs: { min: '0', max: '5', step: '0.5' } } });
+    const hlf = await fakeRun(...svgOk(), undefined, { exportPage: half, exportOptions: vxCustom({ strokeWidth: 2.5 }) });
+    assert.equal(hlf.result.state, 'done');
+    assert.equal(half.field('strokes.stroke_width')._value, '2.5');
+    assert.equal(hlf.status.exportApplied.adjusted, undefined);
+    console.log('ok an off-step stroke width is rounded to the field (2.5 -> 3 at step 1, kept at step 0.5); the download starts');
+
+    // A field the rounding cannot fix is put back the way the site had it; that item still downloads.
+    const patterned = fakeExportPage({ stroke: { type: 'text', attrs: { pattern: '[0-9]+' } } });
+    const rev = await fakeRun(...svgOk(), undefined, { exportPage: patterned, exportOptions: vxCustom({ draw: 'stroke_shapes', strokeWidth: 2.5 }) });
+    assert.equal(rev.result.state, 'done', JSON.stringify(rev.result));
+    assert.equal(rev.status.exportApplied.note, 'reverted strokes.stroke_width');
+    assert.equal(patterned.field('strokes.stroke_width')._value, '1', 'back to the site value');
+    assert.equal(patterned.field('draw_style').value, 'stroke_shapes', 'the other choices stay');
+    assert.match(rev.status.exportApplied.invalid[0], /^strokes\.stroke_width=2\.5 \(Invalid value \(pattern\)\.\)$/);
+    // A field we never wrote (fixed size makes an empty width required): the item falls back to General.
+    const fixedPage = fakeExportPage();
+    const fb = await fakeRun(...svgOk(), undefined, { exportPage: fixedPage, exportOptions: vxCustom({ fixedSize: true, group: 'color' }) });
+    assert.equal(fb.result.state, 'done', JSON.stringify(fb.result));
+    assert.equal(fb.status.exportApplied.note, 'general');
+    assert.deepEqual([fixedPage.field('svg.fixed_size').checked, fixedPage.field('group_by').value], [false, 'none'], 'General for this item');
+    assert(!fb.calls.includes('blocked'), fb.calls.join(','));
+    console.log('ok an invalid field is reverted (or the item falls back to General) before the click; the download starts');
+
+    // The site disables Download for a moment after a change: the click waits for it instead of hitting it disabled.
+    const flicker = fakeExportPage({ disableFor: 400 });
+    const flk = await fakeRun(...svgOk(), undefined, { exportPage: flicker, exportOptions: vxCustom({ draw: 'stroke_edges' }) });
+    assert.equal(flk.result.state, 'done', JSON.stringify(flk.result));
+    assert(flk.calls.filter((c) => c === 'form').length >= 2, 'polled the form until enabled: ' + flk.calls.join(','));
+    assert.deepEqual(flk.calls.filter((c) => /^domClick/.test(c)), ['domClick'], 'one click, on an enabled button');
+    assert(!flk.calls.includes('reclick'));
+    console.log('ok a Download button disabled for a moment after the options is waited for, then clicked once');
+
+    // A first click that sends nothing is repeated once after reclickMs.
+    const deaf = fakeExportPage({ ignoreClicks: 1 });
+    const t1 = Date.now();
+    const re1 = await fakeRun(...svgOk(), undefined, { exportPage: deaf, exportOptions: vxCustom({ preset: 'general' }), reclickMs: 300 });
+    assert.equal(re1.result.state, 'done', JSON.stringify(re1.result));
+    assert.deepEqual(re1.calls.filter((c) => /^(click|reclick)$/.test(c)), ['click', 'reclick']);
+    assert(Date.now() - t1 >= 300);
+    // A click that did reach the site is never repeated (no second download of the same image).
+    const once = await fakeRun(...svgOk(), undefined, { exportPage: fakeExportPage(), exportOptions: vxCustom({ preset: 'general' }), reclickMs: 50 });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(once.calls.filter((c) => /^(click|reclick)$/.test(c)), ['click']);
+    console.log('ok a first click that sends nothing is repeated once; a click that worked never is');
+
+    // A redirect away from the pattern (another host here) is followed once: its target joins the intercept.
+    const CDN = 'https://files.example-cdn.net/out/abc.svg?sig=1';
+    const hop = [paused(302, { Location: CDN }), paused(200, { 'Content-Type': 'image/svg+xml' }, { requestId: 'r2', request: { url: CDN } })];
+    const fol = await fakeRun(hop, { body: svg, base64Encoded: false }, undefined, { exportPage: fakeExportPage(), exportOptions: vxCustom({ preset: 'general' }) });
+    assert.equal(fol.result.state, 'done', JSON.stringify(fol.result));
+    assert.equal(fs.readFileSync(fol.result.svgPath, 'utf8'), svg);
+    const enables = fol.params.filter(([m]) => m === 'Fetch.enable').map(([, p]) => p.patterns.map((x) => x.urlPattern));
+    assert.deepEqual(enables, [[DOWNLOAD_PATTERN], [DOWNLOAD_PATTERN, 'https://files.example-cdn.net/out/abc.svg', 'https://files.example-cdn.net/out/abc.svg?*']]);
+    // Only once, and never for a login bounce or a hop inside the pattern; a foreign host that was not the redirect target stays out.
+    const seen2 = [], calls2 = [];
+    const h2 = downloadHandler({ send: async (m, p) => { calls2.push(m + (p && p.patterns ? ':' + p.patterns.length : '')); return { body: svg }; } }, path.join(temp, 'y.svg'), (r) => seen2.push(r.kind));
+    await h2(paused(302, { Location: CDN }));
+    await h2(paused(302, { Location: 'https://other.example.org/x.svg' }, { request: { url: CDN } }));
+    await h2(paused(200, { 'Content-Type': 'image/svg+xml' }, { request: { url: 'https://other.example.org/x.svg' } }));
+    assert.deepEqual(calls2, ['Fetch.enable:3', 'Fetch.continueRequest', 'Fetch.continueRequest', 'Fetch.continueRequest'], calls2.join(','));
+    assert.deepEqual(seen2, [], 'a second hop is not followed; nothing settles');
+    // A redirect to the site root: the intercept takes that URL only, and a site script on the way is passed on, not "no SVG".
+    const seen3 = [], calls3 = [];
+    const h3 = downloadHandler({ send: async (m, p) => { calls3.push(m + (p && p.patterns ? ':' + p.patterns.map((x) => x.urlPattern).join(' ') : '')); return { body: svg, base64Encoded: false }; } }, path.join(temp, 'z.svg'), (r) => seen3.push(r.kind));
+    await h3(paused(302, { Location: 'https://vectorizer.ai/' }));
+    await h3(paused(200, { 'Content-Type': 'application/javascript' }, { request: { url: 'https://vectorizer.ai/assets/app.js' } }));
+    await h3(paused(200, { 'Content-Type': 'application/json' }, { resourceType: 'XHR', request: { url: 'https://pt.vectorizer.ai/api/state' } }));
+    assert.deepEqual(seen3, [], 'site scripts and XHR never settle the download');
+    assert.deepEqual(calls3, ['Fetch.enable:' + DOWNLOAD_PATTERN + ' https://vectorizer.ai/ https://vectorizer.ai/?*', 'Fetch.continueRequest', 'Fetch.continueRequest', 'Fetch.continueRequest']);
+    await h3(paused(200, { 'Content-Type': 'image/svg+xml' }, { request: { url: 'https://vectorizer.ai/' } }));
+    assert.deepEqual(seen3, ['file'], 'the followed target itself is captured');
+    assert.equal(matchesDownload('https://pt.vectorizer.ai/images/1-a/download?x=1'), true);
+    assert.equal(matchesDownload('https://evilvectorizer.ai/images/1-a/download'), false);
+    console.log('ok a redirect off the download pattern is followed once and its SVG captured');
+
+    // A real no-download: screenshot + evidence file, exportApplied kept in the error status.
+    const dead = fakeExportPage({ ignoreClicks: 99, stroke: { type: 'text', attrs: { pattern: '[0-9]+' } } });
+    const dbgDl = path.join(temp, 'dbg-dl');
+    const nd = await fakeRun(...svgOk(), undefined, { exportPage: dead, exportOptions: vxCustom({ draw: 'stroke_shapes', strokeWidth: 2.5 }), reclickMs: 200, downloadWaitMs: 1200, debug: dbgDl });
+    assert.equal(nd.result.state, 'error');
+    assert.equal(nd.status.message, 'No download started. The site layout may have changed.');
+    assert.equal(nd.status.exportApplied.note, 'reverted strokes.stroke_width', 'exportApplied survives in the error status');
+    const files = fs.readdirSync(dbgDl).filter((n) => n.startsWith('no-download-')).sort();
+    assert.deepEqual(files.map((n) => n.split('.').pop()), ['png', 'txt'], files.join(','));
+    const ev = JSON.parse(fs.readFileSync(path.join(dbgDl, files[1]), 'utf8'));
+    assert.deepEqual(ev.clicks, ['click', 'click'], 'both clicks recorded');
+    assert.deepEqual([ev.form.form, ev.form.valid, ev.form.method, ev.form.action], [true, true, 'get', '/images/abc123/download']);
+    assert.deepEqual(ev.form.button, { tag: 'button', type: 'submit', enabled: true, visible: true, clicked: true });
+    assert.equal(ev.exportApplied.note, 'reverted strokes.stroke_width');
+    assert(ev.waitedMs >= 500 && Array.isArray(ev.requests) && Array.isArray(ev.navigations) && Array.isArray(ev.fetch));
+    assert.equal(ev.url, 'https://vectorizer.ai/images/abc123', 'origin + path only');
+    console.log('ok no download saves a screenshot and the form/click/request evidence, and keeps exportApplied in the status');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

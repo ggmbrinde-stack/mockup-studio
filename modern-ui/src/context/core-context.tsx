@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { en } from "../locales/en";
 import { pt } from "../locales/pt";
 import { hostBridge, subscribeHost, getHostOk } from "../hooks/use-host";
+import { RAMP_MAX } from "../lib/batch-workers";
+import { setBugReportLogSource } from "../lib/bug-report";
 
 export type Lang = "en" | "pt";
 
@@ -196,13 +198,13 @@ const STATUS_TONE: Record<string, string> = {
 
 const POLL_MS_IDLE = 1200;
 const POLL_MS_ACTIVE = 400;
-const SETTINGS_VERSION = 3;
-/* Settings saved before SETTINGS_VERSION: v1 gets the perf defaults again; v2 that still holds the
-   old default of 2 batch workers gets the new default 3 (the batch picks its own count up to it). */
+const SETTINGS_VERSION = 4;
+/* Settings saved before SETTINGS_VERSION: v1 gets the perf defaults again; a saved 3 batch workers
+   (the v3 default) moves to RAMP_MAX, the batch's maximum and the default now (2). */
 function settingsUpgrade(s: any, perfDefaults: () => Partial<PanelSettings>): Partial<PanelSettings> {
   const v = parseInt(s && s.settingsVersion, 10) || 1;
   if (v < 2) return perfDefaults();
-  if (v < 3 && parseInt(s && s.batchWorkers, 10) === 2) return { batchWorkers: 3 };
+  if (v < 4 && parseInt(s && s.batchWorkers, 10) === 3) return { batchWorkers: RAMP_MAX };
   return {};
 }
 const LOG_LIMIT = 200;
@@ -266,7 +268,7 @@ export function CoreProvider({ children }: { children: ReactNode }) {
       pngLongSide: 1700,
       hideOriginal: false,
       warmDaemon: true,
-      batchWorkers: 3,
+      batchWorkers: RAMP_MAX,
       vectorizeShortcut: { ...DEFAULT_SHORTCUT },
       vx: { ...VX_DEFAULTS },
     },
@@ -284,6 +286,8 @@ export function CoreProvider({ children }: { children: ReactNode }) {
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  // A failure report carries the panel log that led to it (lib/bug-report.ts).
+  useEffect(() => { setBugReportLogSource(() => stateRef.current._logLines || []); }, []);
 
   const settingsRef = useRef(state.settings);
   settingsRef.current = state.settings;
@@ -542,10 +546,10 @@ export function CoreProvider({ children }: { children: ReactNode }) {
   /* v2.3.8 made warm Chrome and parallel pages the default; an older saved copy is re-seeded once. */
   const perfDefaultsPatch = useCallback((): Partial<PanelSettings> => {
     const admin = ((window as any).VBADMIN && (window as any).VBADMIN.defaults) || {};
-    const bw = admin.batchWorkers !== undefined ? parseInt(admin.batchWorkers, 10) : 3;
+    const bw = admin.batchWorkers !== undefined ? parseInt(admin.batchWorkers, 10) : RAMP_MAX;
     return {
       warmDaemon: admin.warmDaemon !== undefined ? !!admin.warmDaemon : true,
-      batchWorkers: (isFinite(bw) && bw >= 1) ? bw : 3,
+      batchWorkers: (isFinite(bw) && bw >= 1) ? bw : RAMP_MAX,
       settingsVersion: SETTINGS_VERSION,
     };
   }, []);

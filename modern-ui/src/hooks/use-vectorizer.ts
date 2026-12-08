@@ -4,6 +4,7 @@ import { hostBridge, setHostOk, getCS, useHost } from "../hooks/use-host";
 import { effectiveChannel } from "../lib/update-channel";
 import { isFreshUpdateCheck, updateCheckDisplay, updateRunStatus } from "../lib/update-check-display";
 import { recordBugReport } from "../lib/bug-report";
+import { exportNote } from "../lib/export-note";
 import { workerCap } from "../lib/batch-workers";
 import { newKeeper, keeperShouldStart, keeperStarted, keeperSaw, keeperState } from "../lib/warm-keeper";
 import { startSignIn, checkSignIn } from "../lib/sign-in-handover";
@@ -193,6 +194,7 @@ export function useVectorizer() {
 
   const handleRunState = useCallback((s: any) => {
     if (live.current.runStartedAt) actions.setRunTimerDetail("");
+    if (s.state === "done" || s.state === "error") { const note = exportNote(actions.t, s.exportApplied); if (note) actions.log(note); }
     switch (s.state) {
       case "starting": case "launching": case "loading": case "uploading":
       case "vectorizing": case "result": case "downloading": {
@@ -202,6 +204,7 @@ export function useVectorizer() {
         break;
       }
       case "loginRequired":
+        recordBugReport("agent", "login_required", live.current.settings, actions.runElapsedMs(), "not_requested", { message: s.message || "", agentState: "loginRequired" });
         actions.setState({ waiting: false, shortcutStatusPath: "" });
         actions.setStatusKey("statusLoginRequired");
         actions.setDetail((s.message || actions.t("statusSignInHint")) + (live.current.runStartedAt ? " · ⏱ " + actions.fmtElapsed(actions.runElapsedMs()) : ""));
@@ -209,7 +212,7 @@ export function useVectorizer() {
         actions.setState({ runStartedAt: 0 });
         break;
       case "error": {
-        recordBugReport("agent", "failed", live.current.settings, actions.runElapsedMs());
+        recordBugReport("agent", "failed", live.current.settings, actions.runElapsedMs(), "not_requested", { message: s.message || "" });
         actions.setState({ waiting: false, shortcutStatusPath: "" });
         const elapsed = actions.runElapsedMs();
         actions.setState({ runStartedAt: 0 });

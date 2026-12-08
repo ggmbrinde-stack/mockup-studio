@@ -20,7 +20,9 @@ VB.closeBatchTempDoc = function () {
   return VB.toJSON({ ok: true, closed: true, closeMs: (new Date()).getTime() - t0 });
 };
 
-VB.prepareBatch = function (pngLongSide) {
+/* exportCount (optional): export only the first N items here; the panel exports the rest one by
+   one with VB.exportBatchItem(i, size, jobId, true) while the first uploads run. Default: all. */
+VB.prepareBatch = function (pngLongSide, exportCount) {
   try { VB.closeBatchTempDoc(); } catch (ctE) { }
   try {
     pngLongSide = parseInt(pngLongSide, 10);
@@ -119,8 +121,10 @@ VB.prepareBatch = function (pngLongSide) {
     VB._batch = { pngLongSide: pngLongSide, docFullName: docFullName, docName: docName, count: refs.length, jobId: jobId, meta: meta };
     VB._batchItems = refs;
     VB._currentOriginalItem = null;
+    var exportN = parseInt(exportCount, 10);
+    if (!isFinite(exportN) || exportN < 1 || exportN > refs.length) exportN = refs.length;
 
-    /* Export all PNGs in one pass so the panel can dispatch daemon jobs in parallel.
+    /* Export the first exportN PNGs in one pass (all of them unless the panel asked for fewer).
        One hidden temp document serves the whole batch: created for the first item, emptied after
        each export, and closed once in the outer finally below, on every return path. A temp
        document that is not empty before an item is replaced by a fresh one. The temp document
@@ -134,7 +138,7 @@ VB.prepareBatch = function (pngLongSide) {
     var lastSt = null;
     var exportedAll = false;
     try {
-    for (var ei = 0; ei < refs.length; ei++) {
+    for (var ei = 0; ei < exportN; ei++) {
       var src = refs[ei];
       var union = null;
       try { union = VB.itemBox(src); } catch (ubE) { union = null; }
@@ -214,8 +218,8 @@ VB.prepareBatch = function (pngLongSide) {
     } finally {
       var endT0 = (new Date()).getTime();
       /* After a full export the temp document is closed later, off the critical path: the panel
-         calls VB.closeBatchTempDoc() once the first upload has started (and on finish, cancel and the
-         next prepareBatch). The user's document is reactivated first, as before. A failed export,
+         calls VB.closeBatchTempDoc() once the last item is exported (and on finish, cancel and the
+         next prepareBatch); VB.exportBatchItem(..., true) reuses it meanwhile. The user's document is reactivated first, as before. A failed export,
          or a temp document that is not empty, is closed here, as before. */
       var keepTemp = false;
       try { keepTemp = !!tempDoc && exportedAll && tempDoc.pageItems.length === 0; } catch (ktE) { keepTemp = false; }
@@ -239,7 +243,7 @@ VB.prepareBatch = function (pngLongSide) {
     }
 
     VB.log("prepareBatch: " + refs.length + " item(s), job=" + jobId + ", pngs=" + pngPaths.length);
-    return VB.toJSON({ ok: true, count: refs.length, docFullName: docFullName, docName: docName, jobId: jobId, items: items, pngPaths: pngPaths });
+    return VB.toJSON({ ok: true, count: refs.length, exported: pngPaths.length, docFullName: docFullName, docName: docName, jobId: jobId, items: items, pngPaths: pngPaths });
   } catch (e) {
     VB.log("prepareBatch error: " + e);
     return VB.toJSON({ ok: false, error: String(e) });
@@ -350,13 +354,37 @@ VB.resolveBatchOriginal = function (index, jobId, docFullName, docName) {
     return VB.toJSON({ ok: false, error: String(e) });
   }
 };
+VB._sameDoc = function (a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try { return String(a.name) === String(b.name) && String(a.fullName) === String(b.fullName); } catch (e) { return false; }
+};
+/* The open document a batch was prepared from, or null. */
+VB._findBatchDoc = function (batch) {
+  for (var i = 0; i < app.documents.length; i++) {
+    var d = app.documents[i];
+    try {
+      if (batch.docFullName ? String(d.fullName) === batch.docFullName : String(d.name) === batch.docName) return d;
+    } catch (e) { }
+  }
+  return null;
+};
 /* jobId is optional and comes from prepareBatch's reply. When the panel sends it,
    an export belonging to another window's batch is refused instead of exporting
-   whatever that other batch happened to select. */
-VB.exportBatchItem = function (index, pngLongSide, jobId) {
+   whatever that other batch happened to select.
+   keepTemp (optional, the panel's overlapped batch export): reuse the batch's hidden temp document
+   (VB._batchTempDoc) and leave it open and empty for the next item; VB.closeBatchTempDoc() closes
+   it. The user's document is active again on return, so placements in between see it. */
+VB.exportBatchItem = function (index, pngLongSide, jobId, keepTemp) {
   var tempDoc = null;
   var doc = null;
   var src = null;
+  var dupItem = null;
+  keepTemp = !!keepTemp;
+  var st = {};
+  var stepT0 = (new Date()).getTime();
+  var lapT = stepT0;
+  var lap = function (key) { var n = (new Date()).getTime(); st[key] = n - lapT; lapT = n; };
   try {
     index = parseInt(index, 10);
     if (!isFinite(index) || index < 0) return VB.toJSON({ ok: false, error: "badArgs" });
@@ -369,6 +397,12 @@ VB.exportBatchItem = function (index, pngLongSide, jobId) {
     src = refs[index] || null;
     if (app.documents.length === 0) return VB.toJSON({ ok: false, error: "noDocument" });
     doc = app.activeDocument;
+    /* The batch's own temp document in front (a click on its tab) still means the source document:
+       export from that one, and leave it active again. */
+    if (keepTemp && VB._batchTempDoc && VB._sameDoc(doc, VB._batchTempDoc)) {
+      var srcDoc = VB._findBatchDoc(batch);
+      if (srcDoc) doc = srcDoc;
+    }
     if (!VB.isDocEditable(doc)) return VB.toJSON({ ok: false, error: "documentLocked" });
     var docFullName = ""; var docName = "";
     try { docFullName = String(doc.fullName); } catch (e0) { docFullName = ""; }
@@ -423,17 +457,34 @@ VB.exportBatchItem = function (index, pngLongSide, jobId) {
     // PNG another agent run is still uploading.
     var pngFile = new File(bf.fsName + "/vectorizer_export_batch_" + String(batch.jobId || "job") + "_" + index + ".png");
     if (pngFile.exists) pngFile.remove();
+    lap("prepMs");
 
-    tempDoc = app.documents.add();
+    if (keepTemp) {
+      tempDoc = VB._batchTempDoc;
+      VB._batchTempDoc = null; // given back in finally when it is still empty
+      if (tempDoc) {
+        var clean = false;
+        try { clean = tempDoc.pageItems.length === 0; } catch (cleanE) { clean = false; tempDoc = null; }
+        if (tempDoc && !clean) {
+          VB.log("exportBatchItem: temp document not empty before item " + index + "; using a fresh one");
+          try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce0) { }
+          tempDoc = null;
+          lap("closeMs");
+        }
+      }
+    }
+    if (!tempDoc) { tempDoc = app.documents.add(); lap("addMs"); }
     if (!tempDoc) return VB.toJSON({ ok: false, error: "duplicateFailed" });
     var dupOk = false;
-    try { src.duplicate(tempDoc, ElementPlacement.PLACEATBEGINNING); dupOk = true; } catch (dupErr1) {
-      try { src.duplicate(tempDoc); dupOk = true; } catch (dupErr2) {
+    try { dupItem = src.duplicate(tempDoc, ElementPlacement.PLACEATBEGINNING); dupOk = true; } catch (dupErr1) {
+      try { dupItem = src.duplicate(tempDoc); dupOk = true; } catch (dupErr2) {
         VB.log("exportBatchItem duplicate error " + index + " (" + src.typename + "): " + dupErr1 + " / " + dupErr2);
       }
     }
     if (!dupOk || tempDoc.pageItems.length === 0) return VB.toJSON({ ok: false, error: "duplicateFailed" });
+    lap("duplicateMs");
     try { app.activeDocument = tempDoc; } catch (actErr) { }
+    lap("activateMs");
 
     var tempBounds = [];
     for (var k = 0; k < tempDoc.pageItems.length; k++) {
@@ -442,6 +493,7 @@ VB.exportBatchItem = function (index, pngLongSide, jobId) {
     var tempUnion = VB.unionBounds(tempBounds);
     if (!tempUnion || !(tempUnion.width > 0.01) || !(tempUnion.height > 0.01)) tempUnion = union;
     if (!VB.fitArtboard(tempDoc, tempUnion)) return VB.toJSON({ ok: false, error: "artboardFailed" });
+    lap("fitMs");
 
     // Budget the export in pixels, not only in long side: "Original (1 px/pt)" on a large
     // artboard used to produce a 100+ megapixel PNG that vectorizer.ai will not vectorize
@@ -450,16 +502,33 @@ VB.exportBatchItem = function (index, pngLongSide, jobId) {
     var pngErr = VB.exportPng(tempDoc, pngFile, fit);
     if (pngErr) { VB.log("exportBatchItem " + index + " export failed: " + pngErr); return VB.toJSON({ ok: false, error: "exportFailed" }); }
     VB.log("exportBatchItem " + index + " resolution=" + fit.resolution + " px=" + fit.pixels + (fit.capped ? " (capped by " + VB.MAX_INPUT_PIXELS + " px budget)" : ""));
+    lap("exportMs");
+    if (fit.writes) st.writes = fit.writes;
 
-    VB._currentOriginalItem = src;
-    VB._exportDocFullName = docFullName;
-    VB._exportDocName = docName;
+    if (keepTemp) {
+      // A batch item: placement resolves its original by VB_BATCH index, never through these.
+      try { if (dupItem) dupItem.remove(); } catch (rmE) { }
+      lap("clearMs");
+      var empty = false;
+      try { empty = tempDoc.pageItems.length === 0; } catch (keE) { empty = false; }
+      if (empty) { VB._batchTempDoc = tempDoc; tempDoc = null; } // kept for the next item
+      else { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce1) { } tempDoc = null; lap("closeMs"); }
+      try { app.activeDocument = doc; } catch (ae1) { }
+      doc = null; // active again: finally does not switch a second time
+      lap("reactivateMs");
+    } else {
+      VB._currentOriginalItem = src;
+      VB._exportDocFullName = docFullName;
+      VB._exportDocName = docName;
+    }
+    st.totalMs = (new Date()).getTime() - stepT0;
     VB.log("exportBatchItem " + index + " done (" + src.typename + "): " + pngFile.fsName);
-    return VB.toJSON({ ok: true, pngPath: pngFile.fsName, union: union, docFullName: docFullName, docName: docName, index: index, jobId: String(batch.jobId||""), resolution: fit.resolution, megapixels: fit.megapixels || 0, pixelCapped: !!fit.capped });
+    return VB.toJSON({ ok: true, pngPath: pngFile.fsName, union: union, docFullName: docFullName, docName: docName, index: index, jobId: String(batch.jobId||""), resolution: fit.resolution, megapixels: fit.megapixels || 0, pixelCapped: !!fit.capped, exportSteps: st });
   } catch (e) {
     VB.log("exportBatchItem error: " + e);
     return VB.toJSON({ ok: false, error: String(e) });
   } finally {
+    // A failed export (or the one-off mode) closes its temp document; the batch aborts on a failure.
     if (tempDoc) { try { tempDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (ce) { } }
     try { if (doc) app.activeDocument = doc; } catch (ae) { }
   }

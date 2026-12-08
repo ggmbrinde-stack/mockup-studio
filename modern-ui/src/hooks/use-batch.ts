@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useCallback } from "react";
 import { useCore } from "../context/core-context";
 import { useHost } from "../hooks/use-host";
 import { recordBugReport } from "../lib/bug-report";
-import { workerCap, rampWorkers, isSiteBusy, staggerWait, SLOW_ITEM_MS } from "../lib/batch-workers";
+import { exportNote } from "../lib/export-note";
+import { workerCap, rampWorkers, isSiteBusy, isSiteStalled, staggerWait, SLOW_ITEM_MS, SLOW_ITEMS_BACKOFF } from "../lib/batch-workers";
 
 const JOB_TIMEOUT_MS = 300000; // the agent's own run timeout (daemon /run and host --timeout)
 // A status file that has not changed for a whole job timeout means a lost or frozen run.
@@ -15,6 +16,10 @@ const LAUNCH_LIMIT_MS = 600000;
 // How long a batch waits for a Warm Chrome that is starting. The one bound per batch: items don't
 // wait again, and run.js counts its own wait from the daemon's start, not from each item.
 const WARM_START_WAIT_MS = 90000;
+// Agent states past vectorizer.ai's processing: a site stall does not cancel these jobs.
+const PAST_SITE: Record<string, boolean> = { result: true, downloading: true, done: true };
+// The user switched documents during the overlapped export: try the next export again this often.
+const EXPORT_RETRY_MS = 1000;
 
 /* A worker slot is freed once per item: when its agent run is done (S4), or when it fails or is skipped. */
 function freeSlot(b: any, j: any) {
@@ -153,14 +158,17 @@ export function useBatch() {
        repeat is dropped here. A ref, not state, because two calls can land before React
        commits the first. Explicit statuses go through setStatus and are never hidden. */
     const text = (prefix ? (prefix + " ") : "") + msg;
-    if (text === lastBatchStatusRef.current) return;
-    lastBatchStatusRef.current = text;
+    // Exports paused on another document: the same "switch back" line placement uses.
+    const detail = b.exportPaused ? actions.t("switchDoc") + " " + (b.docName || "") : (b.docName || "");
+    if (text + " | " + detail === lastBatchStatusRef.current) return;
+    lastBatchStatusRef.current = text + " | " + detail;
     actions.setStatus(text);
-    actions.setDetail(b.docName || "");
+    actions.setDetail(detail);
   }, [live.current.batch, actions, batchLabel, batchProgressStage]);
 
-  /* prepareBatch leaves its hidden temp document open; it is closed here once, off the critical
-     path (after the first upload, or at finish/cancel; the next prepareBatch closes a leftover). */
+  /* prepareBatch leaves its hidden temp document open for the per-item exports; it is closed here
+     once, off the critical path (after the last export once the first upload is on its way, or at
+     finish/cancel/abort; the next prepareBatch closes a leftover). */
   const closeTempDoc = useCallback((b: any) => {
     b.tempDocOpen = false;
     try { evalJsx("VB.closeBatchTempDoc ? VB.closeBatchTempDoc() : ''", (txt: string) => {
@@ -180,10 +188,12 @@ export function useBatch() {
     actions.log("PERF batch-summary items=" + b.total + " ok=" + b.ok + " failed=" + b.failed + " skipped=" + b.skipped +
       (b.cancelled ? " cancelled=1" : "") + " workers=" + (b.workers || 1) + (b.clickAt ? " wall=" + (Date.now() - b.clickAt) : "") +
       (Object.keys(perf.avg).length ? " avg: " + kv(perf.avg) : "") + (perf.slowest ? " slowest=" + perf.slowest : ""));
+    if (b.stalled) actions.log("PERF batch-stalled placed=" + b.ok + " cancelled=" + (b.stallCancelled || 0) + " notSent=" + (b.notSent || 0));
     const success = !b.cancelled && b.ok === b.total && b.failed === 0 && b.skipped === 0;
-    if (!success && !b.cancelled) recordBugReport(b.reportStage || "agent", b.reportCode || "failed", live.current.settings, Date.now() - (b.startedAt || Date.now()));
-    const statusKey = b.cancelled ? "statusBatchCancelled" : success ? "statusBatchDone" : "statusBatchPartial";
-    const msg = batchLabel(statusKey, { ok: b.ok, n: b.total });
+    if (!success && !b.cancelled) recordBugReport(b.reportStage || "agent", b.reportCode || "failed", { ...live.current.settings, batchWorkers: b.workers || live.current.settings.batchWorkers },
+      Date.now() - (b.startedAt || Date.now()), "not_requested", { message: b.reportMessage, agentState: b.reportAgentState });
+    const statusKey = b.cancelled ? "statusBatchCancelled" : b.stalled ? "statusBatchStalled" : success ? "statusBatchDone" : "statusBatchPartial";
+    const msg = batchLabel(statusKey, { ok: b.ok, n: b.total, failed: b.failed || 0, notSent: b.notSent || 0 });
     actions.setStatus(msg);
     actions.setDetail(detail || ("ok " + b.ok + "/" + b.total + (b.failed ? (", failed " + b.failed) : "") + (b.skipped ? (", skipped " + b.skipped) : "")));
     actions.addHistory(success ? "batchPlaced" : "batchFailed", b.docName || "", success, msg);
@@ -200,8 +210,10 @@ export function useBatch() {
   const scheduleBatch = useCallback((token: number, batchOverride?: any) => {
     const b = live.current.batch || batchOverride;
     if (!b || b.cancelled || token !== live.current.runToken) return;
+    b.scheduled = true; // the batch is past its Warm Chrome wait: a finished export may start an upload
     const limit = Math.max(1, b.workers || 1); // picked at batch start, lowered by backOff
-    while ((b.active || 0) < limit && b.next < b.total) {
+    while (!b.stalled && (b.active || 0) < limit && b.next < b.total) {
+      if (b.jobs[b.next] && !b.jobs[b.next].exported) break; // its PNG is still exporting: exportNext comes back
       // Uploads start at least STAGGER_MS apart; come back when the gap has passed.
       const wait = staggerWait(lastUploadAtRef.current, Date.now());
       if (wait > 0) {
@@ -210,10 +222,17 @@ export function useBatch() {
       }
       const j = b.jobs[b.next++]; if (!j) continue;
       lastUploadAtRef.current = Date.now();
+      if (!b.firstUploadAt) {
+        b.firstUploadAt = Date.now();
+        // export = the prepareBatch call (tags + the first PNG); the other PNGs export meanwhile.
+        actions.log("PERF batch-start items=" + b.total + " workers=" + (b.workers || 1) + " firstUpload=" + (b.firstUploadAt - b.clickAt) +
+          " export=" + (b.prepMs || 0) + (j.exportSteps ? " first: " + kv(exportStages(j.exportSteps)) : ""));
+      }
       startBatchJob(j, token, b);
     }
-    // The first upload is on its way (host calls run in order): close the temp document now.
-    if (b.tempDocOpen && b.next > 0) closeTempDoc(b);
+    // The first upload is on its way (host calls run in order): export the next PNG, or close the
+    // temp document once every PNG is out.
+    if (!b.exportsDone) exportNext(token, b); else if (b.tempDocOpen && b.next > 0) closeTempDoc(b);
     if ((b.active || 0) <= 0 && (b.doneCount || 0) >= b.total) finishBatch();
   }, [live, actions, startBatchJob, finishBatch, updateBatchStatus, closeTempDoc]);
 
@@ -228,10 +247,12 @@ export function useBatch() {
     if (!b || !j || j.done) return;
     b.reportStage = j.phase === "place" ? "placement" : j.phase === "pending" ? "export" : "agent";
     b.reportCode = reason === "no status" ? "no_status" : reason === "no SVG" ? "no_svg" : reason === "login required" ? "login_required" : /^stuck:/.test(reason) ? "timeout" : "failed";
+    b.reportMessage = reason || ""; b.reportAgentState = j.lastState || "";
     j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; freeSlot(b, j);
     actions.addHistory("batchFailed", "#" + (j.index + 1), false, reason || "error");
     actions.log("Batch item " + (j.index + 1) + " failed: " + (reason || ""));
     if (isSiteBusy(reason)) backOff(b, /^stuck:|not processing/i.test(reason) ? "stall" : "busy");
+    if (isSiteStalled(reason)) stopOnStall(b);
     if (!b.cancelled) { updateBatchStatus(); scheduleBatch(token); batchMaybeFinish(); }
     else batchMaybeFinish();
   }, [live.current.batch, actions, updateBatchStatus, scheduleBatch, batchMaybeFinish]);
@@ -444,7 +465,8 @@ export function useBatch() {
         return setTimeout(() => pollBatchJob(j, token), 450);
       }
       j.lastStatusAt = Date.now();
-      if (s.state === "vectorizing") { if (!j.vecSince) j.vecSince = now; else if (now - j.vecSince > SLOW_ITEM_MS) backOff(b, "slow"); }
+      j.lastState = s.state; // stopOnStall lets jobs past the site (result, download) finish
+      if (s.state === "vectorizing") { if (!j.vecSince) j.vecSince = now; else if (now - j.vecSince > SLOW_ITEM_MS) slowItem(b, j); }
       j.stageLabel = batchStageLabel(s);
       updateBatchStatus();
       const age = Date.now() - Number(s.time || 0);
@@ -460,6 +482,10 @@ export function useBatch() {
       if (s.state === "launching" && age > 180000) return batchFailJob(j, "stuck: launching", token);
       if (s.state === "starting" && !noPid && age > 150000) return batchFailJob(j, "stuck: starting", token);
       if (s.state === "loginRequired") return batchFailJob(j, "login required", token);
+      if (s.state === "error" || s.state === "done") {
+        const note = exportNote(actions.t, s.exportApplied);
+        if (note) actions.log("Batch item " + (j.index + 1) + ": " + note);
+      }
       if (s.state === "error") return batchFailJob(j, s.message || "agent error", token);
       if (s.state === "done") {
         if (!s.svgPath) return batchFailJob(j, "no SVG", token);
@@ -467,12 +493,123 @@ export function useBatch() {
         // placed. Not a one-shot run: it writes 'done' before closing its Chrome, which still holds
         // the profile, so that slot frees in the place callback as before.
         j.doneAt = Date.now(); j.agentStatus = s;
-        if (s.timings && Number(s.timings.vectorizeMs) > SLOW_ITEM_MS) backOff(b, "slow");
+        if (s.timings && Number(s.timings.vectorizeMs) > SLOW_ITEM_MS) slowItem(b, j);
         if (s.viaDaemon || s.warm) { freeSlot(b, j); scheduleBatch(token); }
         return placeBatchJob(j, s.svgPath, s, token);
       }
       setTimeout(() => pollBatchJob(j, token), 350);
     });
+  }
+
+  /* An item past SLOW_ITEM_MS on the site. One slow item is usually one complex image, so the
+     batch backs off only once SLOW_ITEMS_BACKOFF items have been slow; each item counts once. */
+  function slowItem(b: any, j: any) {
+    if (!b || j.slow) return;
+    j.slow = true;
+    b.slowCount = (b.slowCount || 0) + 1;
+    if (b.slowCount >= SLOW_ITEMS_BACKOFF) backOff(b, "slow");
+  }
+
+  /* Overlap: after prepareBatch's first PNG the others export one at a time while the first uploads
+     run. Host calls run in order, so an export never collides with a placement. Each export checks
+     the batch's jobId (another batch: abort) and document (another one in front: pause, retry). */
+  function exportNext(token: number, b: any) {
+    if (!b || b.exporting || b.exportsDone || b.cancelled || b.stalled || token !== live.current.runToken) return;
+    const j = b.jobs.find((x: any) => !x.exported);
+    if (!j) { b.exportsDone = true; return; }
+    b.exporting = true;
+    const t0 = Date.now();
+    try { evalJsx(`VB.exportBatchItem(${j.index}, ${b.size}, ${JSON.stringify(String(b.jobId))}, true)`, (txt: string) => {
+      b.exporting = false;
+      // Stopped (Stop, or a site stall that keeps its downloads running): the temp document closes after
+      // this export, nothing else exports, and a late result or failure changes nothing.
+      if (b.cancelled || b.stalled || token !== live.current.runToken) return;
+      let r: any = null;
+      try { r = parseResult(txt); } catch { r = null; }
+      if (r && r.error === "docChanged") {
+        // The user is on another document: wait for them (uploads and placements go on as they do),
+        // try again every EXPORT_RETRY_MS. Stop ends it through the cancelled check in exportNext.
+        if (!b.exportPaused) {
+          b.exportPaused = true;
+          actions.log("Batch export paused at item " + (j.index + 1) + ": switch back to " + (b.docName || "the source document") + ".");
+          updateBatchStatus();
+        }
+        b.exporting = true; // one retry timer holds the pump
+        setTimeout(() => { b.exporting = false; exportNext(token, b); }, EXPORT_RETRY_MS);
+        return;
+      }
+      if (b.exportPaused) {
+        b.exportPaused = false;
+        actions.log("Batch export resumed at item " + (j.index + 1) + ".");
+        updateBatchStatus();
+      }
+      if (!r || !r.ok || !r.pngPath) return abortBatch(token, b, j, String((r && r.error) || txt || "exportFailed"));
+      j.pngPath = r.pngPath; j.exported = true;
+      if (!j.union && r.union) j.union = r.union; // prepareBatch's bounds win; the mock host sends only these
+      j.exportSteps = r.exportSteps || { totalMs: Date.now() - t0 };
+      if (b.jobs.every((x: any) => x.exported)) exportsDone(b);
+      if (b.scheduled) scheduleBatch(token, b); // starts this item if a slot is free, then the next export
+      else exportNext(token, b); // still waiting for Warm Chrome: keep exporting
+    }); } catch (e) {
+      b.exporting = false;
+      abortBatch(token, b, j, String(e || "exportFailed"));
+    }
+  }
+
+  function exportsDone(b: any) {
+    b.exportsDone = true;
+    const avg = perfSummary(b.jobs.map((x: any) => exportStages(x.exportSteps))).avg;
+    actions.log("PERF batch-export items=" + b.total + " wall=" + (Date.now() - b.clickAt) + (Object.keys(avg).length ? " avg: " + kv(avg) : ""));
+  }
+
+  /* A failed export ends the whole batch, as before the overlap (docChanged pauses instead): the
+     jobs already running are stopped like a Stop (placed items stay), nothing else starts, and the
+     panel shows the export error. */
+  function abortBatch(token: number, b: any, j: any, error: string) {
+    if (b.cancelled || token !== live.current.runToken) return;
+    b.cancelled = true;
+    actions.log("Batch export failed at item " + (j.index + 1) + ": " + error + "; the batch stops.");
+    recordBugReport("export", "failed", live.current.settings, 0);
+    actions.setState({ runToken: token + 1, busy: false, waiting: false, runStartedAt: 0, batch: null, exportMs: 0 });
+    actions.updateButtons();
+    actions.setStatus(actions.t("statusExportFailed") + " " + friendlyError(error));
+    actions.setDetail(b.ok ? ("ok " + b.ok + "/" + b.total) : "");
+    actions.addHistory("exportFailed", "#" + (j.index + 1), false, error);
+    if (b.tempDocOpen) closeTempDoc(b);
+    try { evalJsx("VB.restoreBatchNotes()", () => { }); } catch { }
+    const paths = b.jobs.map((x: any) => x.statusPath).filter(Boolean);
+    if (paths.length) {
+      const scope = JSON.stringify(encodeURIComponent(JSON.stringify(paths)));
+      try { evalJsx(`VB.agentStopAll ? VB.agentStopAll(${scope}) : VB.agentStop()`, () => { }); } catch { }
+    }
+    actions.events.emit("batch:finished", { cancelled: true, ok: b.ok, failed: b.failed, skipped: b.skipped, total: b.total, docName: b.docName || "" });
+  }
+
+  /* vectorizer.ai stopped processing images (the agent's SiteStalled error): after one stall it holds
+     every upload, so the batch stops there. Jobs still waiting on the site are cancelled (only those
+     jobs: Warm Chrome stays up); jobs past it (result, download, placement) finish; items never sent
+     are skipped, so the user can run them again later. Busy and slow only back off (backOff). */
+  function stopOnStall(b: any) {
+    if (!b || b.stalled || b.cancelled) return;
+    b.stalled = true; b.stallCancelled = 0; b.notSent = 0;
+    const held: string[] = [];
+    for (const j of b.jobs) {
+      if (j.done) continue;
+      if (j.phase === "pending") {
+        j.done = true; j.phase = "skipped"; b.skipped++; b.doneCount++; b.notSent++;
+        actions.addHistory("batchSkipped", "#" + (j.index + 1), false, "not sent");
+      } else if (j.phase === "agent" && !PAST_SITE[j.lastState]) {
+        j.done = true; j.phase = "failed"; b.failed++; b.doneCount++; freeSlot(b, j); b.stallCancelled++;
+        if (j.statusPath) held.push(j.statusPath);
+        actions.addHistory("batchFailed", "#" + (j.index + 1), false, "cancelled: vectorizer.ai stalled");
+      }
+    }
+    actions.log("vectorizer.ai stopped processing images; the batch stops: " + b.stallCancelled + " waiting job(s) cancelled, " + b.notSent + " not sent.");
+    if (held.length) {
+      const scope = JSON.stringify(encodeURIComponent(JSON.stringify(held)));
+      try { evalJsx(`VB.agentStopAll ? VB.agentStopAll(${scope}) : ''`, () => { }); } catch { }
+    }
+    if (b.tempDocOpen) closeTempDoc(b);
   }
 
   /* The site is slowing us down: one upload at a time for the rest of this batch (no cooldown:
@@ -607,7 +744,8 @@ export function useBatch() {
     const size = parseInt(String(live.current.settings.pngLongSide), 10);
     const sizeFinite = isFinite(size) ? size : 1700;
     const exportT0 = Date.now();
-    evalJsx(`VB.prepareBatch(${sizeFinite})`, (result: string) => {
+    // Tags every item and exports only the first PNG; exportNext does the rest during the uploads.
+    evalJsx(`VB.prepareBatch(${sizeFinite}, 1)`, (result: string) => {
       // Stopped during the export: no batch to finish, but its temp document may be open.
       if (token !== live.current.runToken) return closeTempDoc({});
       const r = parseResult(result);
@@ -630,12 +768,13 @@ export function useBatch() {
         const it = items[i] || {};
         const union = it.union || null;
         const pngPath = pngPaths[i] || it.pngPath || "";
-        jobs.push({ index: i, phase: "pending", done: false, union: union, pngPath: pngPath, statusPath: "", stageLabel: "", startedAt: 0, exportMs: 0, agentStartedAt: 0, lastStatusAt: 0, busyRetries: 0, _startRetries: 0, docFullName: "", docName: "", jobId: "", exportSteps: it.exportSteps || null });
+        // An older host exports every PNG in prepareBatch: then all items are ready.
+        jobs.push({ index: i, phase: "pending", done: false, union: union, pngPath: pngPath, exported: !!pngPath, statusPath: "", stageLabel: "", startedAt: 0, exportMs: 0, agentStartedAt: 0, lastStatusAt: 0, busyRetries: 0, _startRetries: 0, docFullName: "", docName: "", jobId: "", exportSteps: it.exportSteps || null });
       }
-      const batch = {
+      const batch: any = {
         total: count, next: 0, ok: 0, failed: 0, skipped: 0, doneCount: 0, active: 0, cancelled: false, startedAt: Date.now(),
         docFullName: r.docFullName || "", docName: r.docName || "", jobId: r.jobId || String(Date.now()), jobs: jobs,
-        clickAt: exportT0, workers: 1, tempDocOpen: true, perfStages: [] as Record<string, number>[],
+        clickAt: exportT0, prepMs: exportMs, size: sizeFinite, workers: 1, tempDocOpen: true, perfStages: [] as Record<string, number>[],
       };
       actions.setState({ waiting: true, runStartedAt: Date.now(), batch });
       daemonTriesRef.current = {};
@@ -646,9 +785,7 @@ export function useBatch() {
       const pick = rampWorkers(count, live.current.settings.warmDaemon ? cap : 1);
       batch.workers = pick.n;
       actions.log("PERF workers=" + pick.n + " reason=" + pick.reason + " batch=" + count);
-      const exportAvg = perfSummary(jobs.map((jb) => exportStages(jb.exportSteps))).avg;
-      actions.log("PERF batch-start items=" + count + " workers=" + batch.workers + " export=" + exportMs + " perItem=" + Math.round(exportMs / count) +
-        (Object.keys(exportAvg).length ? " avg: " + kv(exportAvg) : ""));
+      if (jobs.every((jb) => jb.exported)) exportsDone(batch);
       function beginParallelBatch() {
         if (token !== live.current.runToken) return;
         updateBatchStatus(undefined, batch);
@@ -656,6 +793,8 @@ export function useBatch() {
         ensureAgentPaths(() => {
           if (token !== live.current.runToken) return;
           waitForWarmDaemon(cap, token, () => scheduleBatch(token, batch), batch);
+          // Export behind the first Warm Chrome check (uploads go over HTTP, not through the host).
+          exportNext(token, batch);
         });
       }
       if (!live.current.bridgeFolder && hostOk) {

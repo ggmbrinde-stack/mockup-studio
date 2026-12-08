@@ -28,6 +28,10 @@ let signInCheckStatus = "";
 let updatePhase = "uptodate";
 let batchCount = 3;
 let failItem: number | null = null;
+/* Bug reports (Brief G): ?reportKey=active|locked|none picks the key state; the mock team password unlocks. */
+let reportsOn = true;
+let reportKey = (() => { try { return new URLSearchParams(location.search).get("reportKey") || "locked"; } catch { return "locked"; } })();
+const MOCK_TEAM_PASSWORD = "mock team password only";
 
 function agentStatusFor(key: string): any {
   const n = (stageCounts.get(key) || 0) + 1;
@@ -132,6 +136,15 @@ function answer(script: string): string {
   }
   if (s.indexOf("VB.placeSVG(") >= 0) return '{"ok":true,"embedded":true}';
   if (s.indexOf("VB.loadPanelSettings()") >= 0) return "";
+  if (s.indexOf("VB.reportList()") >= 0) {
+    return JSON.stringify({ ok: true, enabled: reportsOn, reports: [{ reportId: "0123456789abcdef01234567", utc: "2026-12-08T10:00:00.000Z",
+      feature: "vectorize", stage: "agent", code: "failed", delivery: reportKey === "active" && reportsOn ? "pending" : "local",
+      report: { schemaVersion: 1, stage: "agent", code: "failed", addonVersion: APP_VERSION } }] });
+  }
+  if (s.indexOf("VB.reportConsent(") >= 0) { reportsOn = s.indexOf("(true)") >= 0; return JSON.stringify({ ok: true, enabled: reportsOn }); }
+  if (s.indexOf("VB.reportKeyState") >= 0) {
+    return JSON.stringify(reportKey === "locked" ? { ok: true, state: "locked", node: "C:/mock/node.exe", script: EXT_PATH + "/agent/bug-reports.js" } : { ok: true, state: reportKey });
+  }
   return "ok";
 }
 
@@ -647,6 +660,19 @@ export function installMockHost(): boolean {
       }),
     },
     util: { openURLInDefaultBrowser: () => { } },
+    /* `node bug-reports.js --unlock`: answers after about a second, like scrypt does. */
+    process: (() => {
+      const outs = new Map<number, (data: string) => void>();
+      return {
+        createProcess: () => ({ err: 0, data: 7 }),
+        stdout: (pid: number, cb: (data: string) => void) => { outs.set(pid, cb); },
+        writeStdin: (pid: number, data: string) => {
+          const ok = data === MOCK_TEAM_PASSWORD + "\n";
+          setTimeout(() => { if (ok) reportKey = "active"; outs.get(pid)?.(JSON.stringify(ok ? { ok: true, state: "active" } : { ok: false, error: "wrong" }) + "\n"); }, 900);
+          return { err: 0 };
+        },
+      };
+    })(),
   };
   g.VBADMIN = g.VBADMIN || {
     defaults: { pngLongSide: 1700, hideOriginal: false, warmDaemon: true, batchWorkers: 4 },

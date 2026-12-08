@@ -74,25 +74,56 @@ function headerOf(headers, name) {
   return hit ? String(hit.value) : '';
 }
 
+/* Does a URL match DOWNLOAD_PATTERN (CDP glob: * is any run of characters)? */
+function matchesDownload(url) {
+  const re = new RegExp('^' + DOWNLOAD_PATTERN.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+  return re.test(String(url || '')) && isSiteHost(url);
+}
+
+/* origin + path, no query: what the evidence file and a followed redirect keep of a URL. */
+function shortUrl(url) {
+  try { const u = new URL(url); return u.origin + u.pathname; } catch (e) { return ''; }
+}
+
 /* Fetch.requestPaused handler for the download. settle() receives {kind:'file', path},
    {kind:'login'} or {kind:'noSvg', message}. Anything that is not the SVG is passed on
    untouched (never a faked empty 200): a signed-out profile gets 303 -> /pricing, and
-   faking that response hid the bounce and ended as "did not finish writing". */
-function downloadHandler(client, svgPath, settle) {
+   faking that response hid the bounce and ended as "did not finish writing".
+   A redirect away from DOWNLOAD_PATTERN (another path or host) is followed once: its
+   target is added to the intercept before the redirect goes on, so the file it leads
+   to is captured instead of the wait running out. `trace` (optional) collects what
+   the handler saw, for the no-download evidence file. */
+function downloadHandler(client, svgPath, settle, trace) {
+  let followed = '';
+  const note = (ev, extra) => { if (trace && trace.length < 20) trace.push(Object.assign({ status: Number(ev.responseStatusCode) || 0, url: shortUrl(ev.request && ev.request.url) }, extra)); };
   return async (ev) => {
     const pass = async () => { try { await client.send('Fetch.continueRequest', { requestId: ev.requestId }); } catch (e) {} };
     const code = Number(ev.responseStatusCode) || 0;
     const type = headerOf(ev.responseHeaders, 'content-type') || 'no content type';
     const noSvg = { kind: 'noSvg', message: 'The site returned no SVG (HTTP ' + code + ', ' + type + ').' };
-    if (ev.resourceType === 'Image' || !isSiteHost(ev.request && ev.request.url)) return pass();
+    const url = (ev.request && ev.request.url) || '';
+    const fromFollowed = !!followed && shortUrl(url) === followed;
+    // Only the download itself or the followed redirect target: anything else (site scripts, XHR) is passed on.
+    if (ev.resourceType === 'Image' || !(matchesDownload(url) || fromFollowed)) return pass();
     if (code >= 300 && code < 400) {
-      await pass();
       let to = '';
-      try { to = new URL(headerOf(ev.responseHeaders, 'location'), (ev.request && ev.request.url) || SITE).href; } catch (e) {}
-      // Any other redirect may still lead to the file; the login watcher and timeout cover the rest.
+      try { to = new URL(headerOf(ev.responseHeaders, 'location'), url || SITE).href; } catch (e) {}
+      note(ev, { to: shortUrl(to) });
+      if (to && !followed && !isLoginPage(to) && !matchesDownload(to) && shortUrl(to)) {
+        followed = shortUrl(to);
+        // That URL only, with or without a query: never a prefix (a redirect to the site root must not catch the site).
+        const glob = followed.replace(/[\\*?]/g, '\\$&');
+        try {
+          await client.send('Fetch.enable', { patterns: [{ urlPattern: DOWNLOAD_PATTERN, requestStage: 'Response' },
+            { urlPattern: glob, requestStage: 'Response' }, { urlPattern: glob + '?*', requestStage: 'Response' }] });
+        } catch (e) {}
+      }
+      await pass();
+      // A redirect inside the pattern is caught again by itself; the login watcher and timeout cover the rest.
       if (isLoginPage(to)) settle({ kind: 'login' });
       return;
     }
+    note(ev, { type });
     if (code !== 200) { await pass(); return settle(noSvg); }
     try {
       const result = await client.send('Fetch.getResponseBody', { requestId: ev.requestId });
@@ -143,6 +174,23 @@ async function acceptSizeDialog(page) {
    from the PNG's IHDR chunk; 0 when the file is not a readable PNG (the caller then keeps the
    dialog check). The live progress overlay could not be detected reliably, so the size decides. */
 const SITE_MAX_PIXELS = 3000000;
+
+/* The download wait: the whole bound, and when a click that sent nothing is repeated once. */
+const DOWNLOAD_WAIT_MS = 120000;
+const RECLICK_MS = 10000;
+
+/* Clicks Download (the first click exactly as before). The repeat, when the button is
+   disabled or gone, submits its form instead. The mark tells a re-rendered button apart. */
+const CLICK_DOWNLOAD = (retry) => {
+  const btn = document.querySelector('button.export_download_button') || document.querySelector('a.App-downloadLink');
+  if (!btn) return 'none';
+  const form = btn.form || (btn.closest ? btn.closest('form') : null);
+  const off = btn.disabled || btn.getAttribute('aria-disabled') === 'true';
+  if (retry && off && form && form.requestSubmit) { form.requestSubmit(); return 'submit'; }
+  btn.__vbClicked = true;
+  btn.click();
+  return off ? 'click-disabled' : 'click';
+};
 function pngPixels(file) {
   let fd = null;
   try {
@@ -328,6 +376,9 @@ async function runJob(opts) {
   let downloadUrl = null;
   let downloadResolve = null;
   let fetchTimer = null;
+  let reclickTimer = null;
+  let onPageRequest = null;
+  let onFrameNav = null;
 
   try {
     if (!browser) {
@@ -539,16 +590,20 @@ async function runJob(opts) {
     lap('downloadPageMs');
     report({ state: 'downloading' });
     const svgPath = path.join(outDir, 'vectorizer_export_' + runStamp + '.svg');
+    const waitMs = opts.downloadWaitMs || DOWNLOAD_WAIT_MS;
+    const fetchTrace = [];
+    let fetchSeen = 0;
     let fetchResolve;
     const fetchPromise = new Promise((resolve, reject) => {
       fetchResolve = resolve;
-      fetchTimer = setTimeout(() => reject(new Error('Fetch.requestPaused timeout')), 120000);
+      fetchTimer = setTimeout(() => reject(new Error('Fetch.requestPaused timeout')), waitMs);
     });
     // This run can return early (login bounce, site error) while the wait is still
     // pending. Without a handler that becomes an unhandled rejection 60s later,
     // which kills the warm daemon and can overwrite an already-written status.
     fetchPromise.catch(() => {});
-    onRequestPaused = downloadHandler(client, svgPath, r => fetchResolve(r));
+    const handle = downloadHandler(client, svgPath, r => fetchResolve(r), fetchTrace);
+    onRequestPaused = ev => { if (ev.resourceType !== 'Image') fetchSeen++; return handle(ev); };
     client.on('Fetch.requestPaused', onRequestPaused);
     try {
       await client.send('Fetch.enable', { patterns: [{ urlPattern: DOWNLOAD_PATTERN, requestStage: 'Response' }] });
@@ -568,8 +623,22 @@ async function runJob(opts) {
       if (vx) {
         const r = await exportOptions.applyExportOptions(page, vx);
         exportApplied = { preset: vx.preset, applied: r.applied.length, missing: r.missing, values: r.values };
-        report({ state: 'downloading', exportApplied });
+        if (Object.keys(r.adjusted).length) exportApplied.adjusted = r.adjusted;
         if (r.missing.length) console.error('Export options not on the page: ' + r.missing.join(', '));
+        // General on a page already set that way changes nothing: no wait, no check, as before.
+        if (r.changed) {
+          exportApplied.changed = r.changed;
+          const settled = await exportOptions.settleForm(page);
+          const fixed = await exportOptions.fixInvalidForm(page, r, settled);
+          if (fixed.note) {
+            exportApplied.note = fixed.note;
+            exportApplied.invalid = settled.invalid.map(f => f.name + '=' + f.value + (f.message ? ' (' + f.message + ')' : ''));
+            console.error('Export options left the Download form invalid (' + exportApplied.invalid.join('; ') + '): ' +
+              (fixed.note === 'general' ? 'this item uses the General preset.' : fixed.note + '.'));
+          }
+          if (fixed.state && fixed.state.button && !fixed.state.button.enabled) console.error('The Download button is still disabled after the export options.');
+        }
+        report({ state: 'downloading', exportApplied });
       }
     } catch (e) {
       if (e === CANCELLED) throw e;
@@ -577,10 +646,30 @@ async function runJob(opts) {
     }
     lap('exportOptionsMs');
 
-    await page.evaluate(() => {
-      const btn = document.querySelector('button.export_download_button') || document.querySelector('a.App-downloadLink');
-      if (btn) btn.click();
-    });
+    // What the click led to: requests and navigations, for the re-click and the evidence file.
+    const clickAt = Date.now();
+    const seen = [];
+    const navs = [];
+    onPageRequest = req => {
+      try {
+        const type = req.resourceType();
+        if (/^(image|font|stylesheet|media)$/.test(type) || seen.length >= 40) return;
+        seen.push({ ms: Date.now() - clickAt, method: req.method(), url: shortUrl(req.url()), type, nav: req.isNavigationRequest() });
+      } catch (e) { }
+    };
+    onFrameNav = frame => { try { if (frame === page.mainFrame() && navs.length < 20) navs.push({ ms: Date.now() - clickAt, url: shortUrl(frame.url()) }); } catch (e) { } };
+    try { page.on('request', onPageRequest); page.on('framenavigated', onFrameNav); } catch (e) { }
+    const clicks = [];
+    clicks.push(await page.evaluate(CLICK_DOWNLOAD, false).catch(e => 'error'));
+    // A click that sent nothing (a button re-rendered or disabled for a moment) is repeated once.
+    const sentDownload = () => fetchSeen > 0 || seen.some(r => matchesDownload(r.url)) || navs.length > 0;
+    reclickTimer = setTimeout(async () => {
+      reclickTimer = null;
+      if (sentDownload()) return;
+      const how = await page.evaluate(CLICK_DOWNLOAD, true).catch(e => 'error');
+      clicks.push(how);
+      console.error('No download request ' + Math.round((opts.reclickMs || RECLICK_MS) / 1000) + ' s after the click: Download again (' + how + ').');
+    }, opts.reclickMs || RECLICK_MS);
 
     // Watch for the login bounce and for the download at the same time. This used
     // to be a fixed 1.2s wait for a redirect that almost never happens, paid by
@@ -591,11 +680,12 @@ async function runJob(opts) {
         fetchPromise,
         page.waitForFunction(() => {
           return /^\/(pricing|support|login|signin|sign-in)\/?$/.test(location.pathname);
-        }, { timeout: 120000, polling: 150 }).then(() => ({ kind: 'login' }), () => ({ kind: 'timeout' }))
+        }, { timeout: waitMs, polling: 150 }).then(() => ({ kind: 'login' }), () => ({ kind: 'timeout' }))
       ]);
     } catch (e) {
       raced = { kind: 'error' };
     }
+    if (reclickTimer) { clearTimeout(reclickTimer); reclickTimer = null; }
     try { await client.send('Fetch.disable'); } catch (e) {}
 
     if (raced.kind === 'login' || isLoginPage(page.url()) || /\/support|\/pricing/i.test(page.url())) {
@@ -606,10 +696,22 @@ async function runJob(opts) {
     if (raced.kind === 'noSvg') {
       await saveShot(page, debugDir, 'no-svg.png');
       const err = { state: 'error', message: raced.message };
+      if (exportApplied) err.exportApplied = exportApplied;
       report(err); return err;
     }
     if (raced.kind !== 'file') {
       const err = { state: 'error', message: 'No download started. The site layout may have changed.' };
+      if (exportApplied) err.exportApplied = exportApplied;
+      let form = null;
+      try { form = await page.evaluate(exportOptions.formStateInPage); } catch (e) { }
+      const evidence = { url: shortUrl(page.url()), waitedMs: Date.now() - clickAt, clicks, form, exportApplied, requests: seen, navigations: navs, fetch: fetchTrace };
+      console.error('No download: clicks=' + clicks.join(',') + ' requests=' + seen.length + ' navigations=' + navs.length +
+        ' form=' + (form ? (form.form ? (form.valid ? 'valid' : 'invalid ' + form.invalid.map(f => f.name).join(',')) : 'none') + ' button=' + JSON.stringify(form.button) : 'unreadable'));
+      if (debugDir) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        await saveShot(page, debugDir, 'no-download-' + stamp + '.png');
+        try { fs.writeFileSync(path.join(debugDir, 'no-download-' + stamp + '.txt'), JSON.stringify(evidence, null, 2)); } catch (e) { }
+      }
       report(err); return err;
     }
     const result = raced.path;
@@ -631,6 +733,9 @@ async function runJob(opts) {
     return { state: 'cancelled' };
   } finally {
     if (fetchTimer) { try { clearTimeout(fetchTimer); } catch (e) {} fetchTimer = null; }
+    if (reclickTimer) { try { clearTimeout(reclickTimer); } catch (e) {} reclickTimer = null; }
+    try { if (page && onPageRequest) page.removeListener('request', onPageRequest); } catch (e) {}
+    try { if (page && onFrameNav) page.removeListener('framenavigated', onFrameNav); } catch (e) {}
     try { if (client) { try { await client.send('Fetch.disable'); } catch (e) {} try { client.detach(); } catch (e) {} } } catch (e) {}
     try { if (page && onResponse) page.removeListener('response', onResponse); } catch (e) {}
     try { if (page && onDialog) page.removeListener('dialog', onDialog); } catch (e) {}
@@ -640,5 +745,5 @@ async function runJob(opts) {
   }
 }
 
-module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN, pngPixels, PROGRESS_PROBE, MODAL_HTML_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, BUSY_PROBE, BUSY_MESSAGE, stalledRead, SITE_STALL_MS, PARK_MAX_MS };
+module.exports = { runJob, makeRunError, isLoginPage, isSiteHost, waitForExportPage, downloadHandler, DOWNLOAD_PATTERN, matchesDownload, CLICK_DOWNLOAD, DOWNLOAD_WAIT_MS, RECLICK_MS, pngPixels, PROGRESS_PROBE, MODAL_HTML_PROBE, RESULT_PROBE, LINK_ENABLED_PROBE, BUSY_PROBE, BUSY_MESSAGE, stalledRead, SITE_STALL_MS, PARK_MAX_MS };
 

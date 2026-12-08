@@ -9,7 +9,7 @@ import { StatusBar } from "@/components/StatusBar";
 import { VectorizeButton } from "@/components/VectorizeButton";
 import { Actions } from "@/components/Actions";
 import { SettingsAccordion } from "@/components/SettingsAccordion";
-import { BugReports } from "@/components/BugReports";
+import { BugReports, ReportsNotice } from "@/components/BugReports";
 import { MagnificPanel } from "@/components/MagnificPanel";
 import { HistoryPanel } from "@/components/HistoryPanel";
 import { LogPanel } from "@/components/LogPanel";
@@ -164,6 +164,7 @@ function Panel() {
         <UpdateBanner />
         <Header onOpenSettings={() => setSettingsOpen(true)} />
         <StatusBar />
+        <ReportsNotice />
         <VectorizeButton />
         <Actions />
         <div id="lastExport" className="hint"></div>
