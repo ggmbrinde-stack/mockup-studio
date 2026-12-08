@@ -51,6 +51,7 @@ function collect(rel, out) {
     return;
   }
   if (SKIP_EXT.has(path.extname(rel).toLowerCase())) return;
+  if (/\.local\.json$/i.test(rel)) return; // per-PC credentials (e.g. agent/notion-report.local.json) never ship
   out.push({ name: rel, data: fs.readFileSync(abs), mtime: stat.mtime });
 }
 

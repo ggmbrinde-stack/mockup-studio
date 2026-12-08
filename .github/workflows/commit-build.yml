@@ -2,7 +2,7 @@ name: Commit build
 
 on:
   push:
-    branches: [develop]
+    branches: [experimental]
 
 permissions:
   contents: read
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/experimental'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -84,7 +84,7 @@ jobs:
           }
           if ($failures) { throw "$failures commit build(s) failed; nothing will be published" }
           [IO.File]::WriteAllText((Join-Path $stage 'manifest.json'), (ConvertTo-Json -Depth 4 -InputObject @($items)), (New-Object System.Text.UTF8Encoding($false)))
-          $provenance = @{ schema=1; repository=$env:GITHUB_REPOSITORY; branch='develop'; event='push'; before=$env:BEFORE_SHA; after=$after; runId=[string]$env:GITHUB_RUN_ID }
+          $provenance = @{ schema=1; repository=$env:GITHUB_REPOSITORY; branch='experimental'; event='push'; before=$env:BEFORE_SHA; after=$after; runId=[string]$env:GITHUB_RUN_ID }
           [IO.File]::WriteAllText((Join-Path $stage 'push.json'), (ConvertTo-Json -Compress -InputObject $provenance), (New-Object System.Text.UTF8Encoding($false)))
       - uses: actions/upload-artifact@v4
         with:

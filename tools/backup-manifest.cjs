@@ -7,6 +7,8 @@ const root = path.resolve(process.argv[3] || '');
 const metadata = path.join(root, 'installer-backup.json');
 const required = ['CSXS/manifest.xml', 'dist/index.html', 'host/core.jsx', 'host/place.jsx',
   'js/bridge/host.js', 'agent/run.js', 'agent/package.json', 'agent/node_modules/puppeteer-core/package.json'];
+// Per-PC credentials (e.g. agent/notion-report.local.json) are not part of any build or backup.
+const isLocal = rel => /\.local\.json$/i.test(rel);
 function digest(file) {
   const h = crypto.createHash('sha256');
   const fd = fs.openSync(file, 'r');
@@ -28,7 +30,7 @@ function collect(dir, relative = '', out = {}) {
     const stat = fs.lstatSync(absolute);
     if (stat.isSymbolicLink()) throw new Error('Backup contains a link: ' + rel);
     if (stat.isDirectory()) collect(absolute, rel, out);
-    else if (stat.isFile()) out[rel] = digest(absolute);
+    else if (stat.isFile()) { if (!isLocal(rel)) out[rel] = digest(absolute); }
     else throw new Error('Unsupported backup entry: ' + rel);
   }
   return out;
@@ -43,7 +45,7 @@ function runtimeFiles(dir) {
         if (['node_modules', 'agent-downloads', 'agent-debug', 'vectorizer-profile'].includes(name)) continue;
         visit(path.join(absolute, name), rel ? rel + '/' + name : name);
       }
-    } else if (st.isFile()) out[rel] = digest(absolute);
+    } else if (st.isFile() && !isLocal(rel)) out[rel] = digest(absolute);
   }
   for (const rel of ['CSXS','dist','css','host','js','modules','agent','index.html']) {
     if (fs.existsSync(path.join(dir, rel))) visit(path.join(dir, rel), rel);
@@ -96,7 +98,8 @@ try {
     if (data.format !== 1 || data.version !== id.version || data.build !== id.build) throw new Error('Backup metadata or identity does not match.');
     const expected = data.files || {};
     const current = Object.keys(files).sort();
-    if (JSON.stringify(current) !== JSON.stringify(Object.keys(expected).sort())) throw new Error('Backup file list changed.');
+    // Older backups may list a local credential; it is no longer part of the comparison.
+    if (JSON.stringify(current) !== JSON.stringify(Object.keys(expected).filter(rel => !isLocal(rel)).sort())) throw new Error('Backup file list changed.');
     for (const rel of current) if (files[rel] !== expected[rel]) throw new Error('Backup file is corrupt: ' + rel);
     console.log(JSON.stringify({ version: id.version, build: id.build, count: current.length }));
   }

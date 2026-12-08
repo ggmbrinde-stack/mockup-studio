@@ -7,7 +7,9 @@ const crypto = require('node:crypto');
 const { build } = require('./make-release-zip.cjs');
 const { validateTarget, decideExisting, publishTarget, validateProvenance } = require('./publish-commit-builds.cjs');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ms-commit-publish-'));
-const sha = 'a'.repeat(40), version = '3.0.7', date = '2026-11-30T12:00:00.000Z';
+// The package embeds the live manifest, so a hardcoded version breaks on every release bump.
+const version = fs.readFileSync(path.join(__dirname, '../CSXS/manifest.xml'), 'utf8').match(/ExtensionBundleVersion="([^"]+)"/)[1];
+const sha = 'a'.repeat(40), date = '2026-11-30T12:00:00.000Z';
 const asset = 'mockup-studio-build-' + sha + '.zip';
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 try {
@@ -23,7 +25,7 @@ try {
   let current = null, created = 0, uploaded = 0;
   const release = () => ({
     tag_name:target.tag, prerelease:true, draft:false, target_commitish:sha,
-    body:'Mockup Studio commit build from develop. ExtensionVersion: ' + version + '. BuildDate: ' + date + '.',
+    body:'Mockup Studio commit build from experimental. ExtensionVersion: ' + version + '. BuildDate: ' + date + '.',
     assets:[],
   });
   const api = {
@@ -57,10 +59,10 @@ try {
 
   const env = {
     GITHUB_REPOSITORY:'ggmbrinde-stack/mockup-studio', UPSTREAM_REPOSITORY:'ggmbrinde-stack/mockup-studio',
-    UPSTREAM_BRANCH:'develop', UPSTREAM_EVENT:'push', UPSTREAM_SHA:sha, UPSTREAM_RUN_ID:'12345',
+    UPSTREAM_BRANCH:'experimental', UPSTREAM_EVENT:'push', UPSTREAM_SHA:sha, UPSTREAM_RUN_ID:'12345',
   };
   const provenance = {
-    schema:1, repository:env.GITHUB_REPOSITORY, branch:'develop', event:'push',
+    schema:1, repository:env.GITHUB_REPOSITORY, branch:'experimental', event:'push',
     before:'b'.repeat(40), after:sha, runId:'12345',
   };
   assert.equal(validateProvenance(provenance, env), provenance);
@@ -79,17 +81,17 @@ try {
       name + ' must not expose a release-write token to install, test or build scripts');
     assert.match(yaml, /persist-credentials: false/);
   }
-  assert.match(buildYaml, /branches: \[develop\]/);
+  assert.match(buildYaml, /branches: \[experimental\]/);
   assert.match(buildYaml, /push\.json/);
   assert.match(prYaml, /pull_request:/);
-  assert.match(prYaml, /branches: \[main, develop\]/);
+  assert.match(prYaml, /branches: \[main, experimental\]/);
   assert.match(prYaml, /node tools\/test-commit-publish\.cjs/);
   assert.match(publishYaml, /workflow_run:/);
   assert.match(publishYaml, /vars\.COMMIT_BUILD_PUBLISH_ENABLED == 'true'/,
     'publisher must be disabled until manual protections are configured');
   assert.match(publishYaml, /github\.event\.workflow_run\.conclusion == 'success'/);
   assert.match(publishYaml, /github\.event\.workflow_run\.event == 'push'/);
-  assert.match(publishYaml, /github\.event\.workflow_run\.head_branch == 'develop'/);
+  assert.match(publishYaml, /github\.event\.workflow_run\.head_branch == 'experimental'/);
   assert.match(publishYaml, /head_repository\.id == github\.event\.repository\.id/);
   assert.match(publishYaml, /github\.ref == 'refs\/heads\/main'/);
   assert.match(publishYaml, /ref: \$\{\{ github\.sha \}\}/, 'publisher must use the default branch commit');
@@ -101,7 +103,7 @@ try {
     'publisher must not run dependency, test or build scripts or cleanup after failure');
   assert.match(publishYaml, /node tools\/publish-commit-builds\.cjs/);
   assert.match(publishYaml, /Retain newest 20 commit builds/);
-  console.log('ok untrusted build and PR scripts have read-only access; trusted workflow_run publishes only successful develop pushes');
+  console.log('ok untrusted build and PR scripts have read-only access; trusted workflow_run publishes only successful experimental pushes');
 } finally {
   const target = path.resolve(base);
   if (target.startsWith(path.resolve(os.tmpdir()) + path.sep)) fs.rmSync(target, { recursive:true, force:true });

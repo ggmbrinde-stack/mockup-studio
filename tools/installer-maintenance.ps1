@@ -78,7 +78,8 @@ function Clean-Tree([string]$path, [string]$allowedRoot) {
 }
 function Copy-Tree([string]$from,[string]$to) {
   New-Item -ItemType Directory -Path $to -Force | Out-Null
-  & robocopy $from $to /E /XJ /R:1 /W:1 /NFL /NDL /NP | Out-Null
+  # Per-PC credentials (*.local.json) never go into backups or come back from one.
+  & robocopy $from $to /E /XJ /R:1 /W:1 /NFL /NDL /NP /XF *.local.json | Out-Null
   if ($LASTEXITCODE -ge 8) { throw "Could not copy $from (robocopy exit $LASTEXITCODE)" }
 }
 function Recover-Interrupted {
@@ -186,6 +187,7 @@ function Save-Backup([switch]$AllowInvalid) {
     if ($trusted) {
       if ($trusted.sourceTrust -in @('bundled','matching')) { $reference = 'matching' }
       foreach ($property in $trusted.files.PSObject.Properties) {
+        if ($property.Name -like '*.local.json') { continue } # older backups may list one
         $file = Join-Path $dest $property.Name.Replace('/','\')
         if (-not (Test-Path -LiteralPath $file) -or (Hash $file) -ne $property.Value) {
           if ($AllowInvalid) { Write-Warning "Current installation is damaged: $($property.Name)"; return 2 }
@@ -267,6 +269,7 @@ try {
           }
           if ($matching) {
             foreach ($property in $matching.files.PSObject.Properties) {
+              if ($property.Name -like '*.local.json') { continue } # older backups may list one
               $relative = $property.Name.Replace('/','\')
               $file = Join-Path $dest $relative
               if (-not (Test-Path -LiteralPath $file)) { $issues += "Missing: $relative" }
@@ -361,7 +364,12 @@ try {
         $saved = Save-Backup -AllowInvalid
         if ($saved -eq 2) { Write-Warning 'Current installation was damaged; no validated backup of it was saved.' }
         Check-Agent-Exit
-        if (Test-Path -LiteralPath $dest) { Move-Item -LiteralPath $dest -Destination $old }
+        if (Test-Path -LiteralPath $dest) {
+          # Backups hold no *.local.json; keep the installed per-PC credentials.
+          & robocopy $dest $stage *.local.json /S /XJ /R:1 /W:1 /NFL /NDL /NP /XD node_modules agent-downloads agent-debug vectorizer-profile | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "Could not keep local settings (robocopy exit $LASTEXITCODE); current installation was not changed." }
+          Move-Item -LiteralPath $dest -Destination $old
+        }
         try {
           Move-Item -LiteralPath $stage -Destination $dest
           $placed = Identity $dest

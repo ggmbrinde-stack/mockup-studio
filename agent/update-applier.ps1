@@ -31,7 +31,7 @@ function Hash-Tree([string]$root) {
     $rel = $f.FullName.Substring($base.Length + 1).Replace('\','/')
     if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Link in update tree: $rel" }
     if ($rel -match '(^|/)(node_modules|agent-downloads|agent-debug|vectorizer-profile|\.git)(/|$)' -or
-        $rel -match '(^|/)(agent-status[^/]*\.json|agent-daemon\.json|agent-log\.txt|log\.txt|updater-backup\.json)$' -or
+        $rel -match '(^|/)(agent-status[^/]*\.json|agent-daemon\.json|agent-log\.txt|log\.txt|updater-backup\.json|[^/]*\.local\.json)$' -or
         $rel -match '\.zip$') { continue }
     $result[$rel] = Hash-File $f.FullName
   }
@@ -58,7 +58,8 @@ function Assert-Backup([string]$root) {
 }
 function Copy-Tree([string]$from,[string]$to) {
   New-Item -ItemType Directory -Path $to -Force | Out-Null
-  & robocopy $from $to /MIR /XJ /R:1 /W:1 /NFL /NDL /NP /XD node_modules agent-downloads agent-debug vectorizer-profile .git /XF updater-backup.json agent-status*.json agent-daemon.json agent-log.txt log.txt *.zip | Out-Null
+  # *.local.json holds per-PC credentials: /XF keeps /MIR from deleting it and keeps it out of backups.
+  & robocopy $from $to /MIR /XJ /R:1 /W:1 /NFL /NDL /NP /XD node_modules agent-downloads agent-debug vectorizer-profile .git /XF updater-backup.json agent-status*.json agent-daemon.json agent-log.txt log.txt *.zip *.local.json | Out-Null
   if ($LASTEXITCODE -ge 8) { throw "Copy failed (robocopy $LASTEXITCODE)." }
 }
 function Remove-PartialBackup([string]$backupPath) {

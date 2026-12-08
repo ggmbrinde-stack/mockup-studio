@@ -311,7 +311,7 @@ function validateBackup(root) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const rel = prefix ? prefix + '/' + entry.name : entry.name;
       if (/(^|\/)(node_modules|agent-downloads|agent-debug|vectorizer-profile|\.git)(\/|$)/.test(rel) ||
-          /(^|\/)(updater-backup\.json|agent-status[^/]*\.json|agent-daemon\.json|agent-log\.txt|log\.txt)$/.test(rel) || /\.zip$/.test(rel)) continue;
+          /(^|\/)(updater-backup\.json|agent-status[^/]*\.json|agent-daemon\.json|agent-log\.txt|log\.txt|[^/]*\.local\.json)$/.test(rel) || /\.zip$/.test(rel)) continue;
       const full = path.join(dir, entry.name);
       if (fs.lstatSync(full).isSymbolicLink()) throw new Error('Backup contains a link.');
       if (entry.isDirectory()) walk(full, rel);

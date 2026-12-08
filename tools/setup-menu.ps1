@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $script:ExtId = 'com.bestofgifts.vectorizerbridge'
 $script:ExtDir = Join-Path $env:APPDATA ('Adobe\CEP\extensions\' + $script:ExtId)
 $script:RuntimeData = Join-Path $env:USERPROFILE 'Documents\VectorizerBridge'
-$script:Items = @('Check current installation', 'Repair app', 'Restore previous version', 'Install or update', 'Remove from this computer', 'Open my files', 'Quit')
+$script:Items = @('Check current installation', 'Repair app', 'Restore previous version', 'Install or update', 'Remove from this computer', 'Open my files', 'Error reports', 'Quit')
 $script:Sel = 0
 $script:ExitCode = 0
 $script:LastActionExit = 0
@@ -273,11 +273,138 @@ function Invoke-LocalScript([string]$Name, [string[]]$ExtraArgs = @()) {
 # install.ps1 now fetches the official Node.js LTS into %LOCALAPPDATA%\Programs\nodejs when
 # the PC has none, so a missing Node is no longer a reason to refuse - it is only worth
 # announcing, because that download needs an internet connection.
-function Get-NodeProblem {
+function Get-NodePath {
+  # Same lookup as installer-maintenance.ps1: PATH first, then the private copy install.ps1 downloads.
   $node = Get-Command node -ErrorAction SilentlyContinue
-  if ($node) { return '' } # install.ps1 validates its sibling npm launcher and version.
-  if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')) { return '' }
+  if ($node) { return [string]$node.Source }
+  $private = Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe'
+  if (Test-Path -LiteralPath $private) { return $private }
+  return ''
+}
+
+function Get-NodeProblem {
+  if (Get-NodePath) { return '' } # install.ps1 validates its sibling npm launcher and version.
   return 'Node.js was not found on this PC.'
+}
+
+# --------------------------------------------------------------------------- error reports
+# The menu only calls the installed agent/bug-reports.js; the key, the password and every file
+# write stay inside that script. Nothing secret is passed as an argument or environment variable.
+
+function Quote-Arg([string]$Value) {
+  # Backslashes before the closing quote must be doubled, or "C:\dir\" would swallow the quote.
+  return '"' + ($Value -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Invoke-ReportsAgent([string]$Node, [string]$Script, [string]$Arguments) {
+  # Runs on this console directly (no pipe, no redirection): the key and password are typed
+  # hidden there, and --setup refuses when stdin or stdout is not a console.
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Node
+  $psi.Arguments = (Quote-Arg $Script) + ' ' + $Arguments
+  $psi.UseShellExecute = $false
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $p.WaitForExit()
+  return $p.ExitCode
+}
+
+function Invoke-ErrorReports {
+  Write-ActionHeader 'Error reports'
+  $agent = Join-Path $script:ExtDir 'agent\bug-reports.js'
+  if (-not (Test-Path -LiteralPath $agent)) {
+    Out-Line '  The panel is not installed, or this version has no error reports. Install or update first.'
+    Wait-Return; return
+  }
+  $node = Get-NodePath
+  if (-not $node) {
+    Out-Line '  Node.js was not found on this PC. Run Install or update first; it sets up Node.js.'
+    Wait-Return; return
+  }
+  Out-Line '  1  Status'
+  Out-Line '  2  Unlock error reports (team password)'
+  Out-Line '  3  Admin: Set up team key'
+  Out-Line '  4  Forget key on this PC'
+  Out-Line ''
+  $answer = Read-Host '  Choose 1-4 (Enter to go back)'
+  $ctrlC = -1073741510 # 0xC000013A: node ended by Ctrl+C at a prompt
+  $answer = ([string]$answer).Trim()
+
+  if ($answer -eq '1') {
+    $state = ''
+    try { $state = ([string](& $node $agent --status 2>$null)).Trim() } catch { }
+    switch ($state) {
+      'active' { Out-Line '  Error reports: active on this PC.' }
+      'locked' { Out-Line '  Error reports: locked on this PC. Choose "Unlock error reports" and type the team password.' }
+      'none'   { Out-Line '  Error reports: not set up. This installation has no encrypted team key.' }
+      default  { Out-Line '  Error reports: the status could not be read.' }
+    }
+    Wait-Return; return
+  }
+
+  if ($answer -eq '2') {
+    Out-Line ''
+    $code = Invoke-ReportsAgent $node $agent '--unlock'
+    Out-Line ''
+    switch ($code) {
+      0 { Out-Line '  Error reports are active on this PC.' }
+      1 { Out-Line '  Not unlocked (cancelled, or see the message above). Nothing was changed.' }
+      $ctrlC { Out-Line '  Cancelled. Nothing was changed.' }
+      2 { Out-Line '  Wrong password three times. Nothing was changed. Ask your admin for the team password.' }
+      3 { Out-Line '  This installation has no encrypted team key yet. Update the panel, or ask your admin.' }
+      4 { Out-Line '  The encrypted team key in this installation is damaged. Repair or update the panel.' }
+      default { Out-Line ('  Unlock failed (exit ' + $code + '). Nothing was changed.') }
+    }
+    Wait-Return; return
+  }
+
+  if ($answer -eq '3') {
+    Out-Line ''
+    Out-Line '  Admin only. This creates the encrypted team key (notion-report.enc.json) in the installed'
+    Out-Line '  panel and shows the team password on screen. Colleagues never need this option.'
+    Out-Line '  If a team key already exists, this replaces it and the team password: you will be asked'
+    Out-Line '  to type REPLACE first, and every colleague must unlock again with the new password.'
+    if (-not (Confirm-Action 'Set up the team key now?')) { Out-Line '  Cancelled.'; Wait-Return; return }
+    # An update mirrors the release onto the panel, so a key that exists only here is lost then:
+    # a copy in the repository's agent folder lets it ship with the next build.
+    $export = ''
+    $repoAgent = Join-Path $env:USERPROFILE 'Videos\GGM\repos\mockup-studio\agent'
+    if (Test-Path -LiteralPath $repoAgent -PathType Container) {
+      if (Confirm-Action ('Also save a copy to ' + $repoAgent + '?') -DefaultYes) { $export = $repoAgent }
+    } else {
+      $folder = ([string](Read-Host '  Folder for a copy of the encrypted key (Enter to skip)')).Trim().Trim('"')
+      if ($folder) {
+        if (Test-Path -LiteralPath $folder -PathType Container) { $export = $folder }
+        else { Out-Line '  That folder does not exist; continuing without a copy.' }
+      }
+    }
+    $arguments = '--setup'
+    if ($export) { $arguments += ' --export ' + (Quote-Arg $export) }
+    Out-Line ''
+    $code = Invoke-ReportsAgent $node $agent $arguments
+    Out-Line ''
+    switch ($code) {
+      0 { if ($export) { Out-Line ('  Team key written, with a copy in ' + $export + '.') } else { Out-Line '  Team key written.' } }
+      1 { Out-Line '  Setup refused or cancelled. Nothing was written; an existing team key was kept.' }
+      $ctrlC { Out-Line '  Cancelled. Nothing was written; an existing team key was kept.' }
+      5 { Out-Line ('  Team key written on this PC, but the copy to ' + $export + ' failed. Copy notion-report.enc.json by hand.') }
+      default { Out-Line ('  Setup failed (exit ' + $code + ').') }
+    }
+    Wait-Return; return
+  }
+
+  if ($answer -eq '4') {
+    Out-Line ''
+    # bug-reports.js asks its own y/N and prints what it did (removed, or nothing to forget).
+    $code = Invoke-ReportsAgent $node $agent '--forget'
+    Out-Line ''
+    switch ($code) {
+      0 { Out-Line '  Done. To use error reports again, choose "Unlock error reports" and type the team password.' }
+      1 { Out-Line '  Nothing was removed.' }
+      $ctrlC { Out-Line '  Cancelled. Nothing was removed.' }
+      default { Out-Line ('  Forget failed (exit ' + $code + '). Nothing was removed.') }
+    }
+    Wait-Return; return
+  }
 }
 
 function Show-NodeWillInstall([string]$Problem, [switch]$CleanInstall) {
@@ -312,8 +439,9 @@ function Get-IllustratorArgs([string]$Question) {
 
 function Invoke-ActionCore([int]$Index) {
   if ($Index -eq 5) { Open-DataFolder; return }
-  if ($Index -eq 6) { return }
+  if ($Index -eq 7) { return }
   if (-not $script:PlainMode) { Clear-Host }
+  if ($Index -eq 6) { Invoke-ErrorReports; return }
 
   if ($Index -eq 0) {
     Write-ActionHeader 'Check current installation (read only)'
@@ -399,6 +527,8 @@ function Invoke-ActionCore([int]$Index) {
   Wait-Return
 }
 function Invoke-Action([int]$Index) {
+  # Check, Open my files and Error reports take no installer lock and no transcript (the team
+  # password shown by the admin setup must never reach installer-log.txt).
   if ($Index -eq 0 -or $Index -ge 5) { Invoke-ActionCore $Index; return }
   $lock = $null
   $transcribing = $false
@@ -435,7 +565,7 @@ while ($true) {
   $choice = -1
 
   if ($script:PlainMode) {
-    $answer = Read-Host '  Choose 1-7 (q to quit)'
+    $answer = Read-Host ('  Choose 1-' + $script:Items.Count + ' (q to quit)')
     if ($null -eq $answer) { break }
     $answer = ([string]$answer).Trim()
     if ($answer -eq 'q' -or $answer -eq 'Q') { break }
@@ -471,7 +601,7 @@ while ($true) {
     }
   }
 
-  if ($choice -eq 6) { exit $script:ExitCode }
+  if ($choice -eq $script:Items.Count - 1) { exit $script:ExitCode }
   Invoke-Action $choice
 }
 exit $script:ExitCode

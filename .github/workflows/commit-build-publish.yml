@@ -1,5 +1,5 @@
 # This workflow must live on protected main. workflow_run uses this default-branch
-# workflow, never the workflow file or publisher script from the develop commit.
+# workflow, never the workflow file or publisher script from the experimental commit.
 name: Publish commit build
 
 on:
@@ -21,7 +21,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'develop' &&
+      github.event.workflow_run.head_branch == 'experimental' &&
       github.event.workflow_run.head_repository.id == github.event.repository.id
     runs-on: windows-latest
     environment: commit-build-publish

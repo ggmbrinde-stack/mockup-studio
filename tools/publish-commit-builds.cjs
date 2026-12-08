@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 // This script must be checked out from protected main by commit-build-publish.yml.
-// Never run a copy from the untrusted develop artifact with release-write credentials.
+// Never run a copy from the untrusted experimental artifact with release-write credentials.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -62,7 +62,7 @@ function apiFor(repo) {
     create(t) {
       command('gh', ['release','create',t.tag,t.file,'--prerelease','--target',t.sha,
         '--title','Commit ' + t.sha,
-        '--notes','Mockup Studio commit build from develop. ExtensionVersion: ' + t.version + '. BuildDate: ' + t.date + '.']);
+        '--notes','Mockup Studio commit build from experimental. ExtensionVersion: ' + t.version + '. BuildDate: ' + t.date + '.']);
     },
     upload(t) { command('gh', ['release','upload',t.tag,t.file]); },
   };
@@ -74,14 +74,14 @@ function pushedCommits(before, after) {
 }
 function validateProvenance(p, env) {
   if (!p || p.schema !== 1 || p.repository !== env.GITHUB_REPOSITORY ||
-      p.repository !== env.UPSTREAM_REPOSITORY || p.branch !== 'develop' ||
+      p.repository !== env.UPSTREAM_REPOSITORY || p.branch !== 'experimental' ||
       p.branch !== env.UPSTREAM_BRANCH || p.event !== 'push' ||
       p.event !== env.UPSTREAM_EVENT || p.after !== env.UPSTREAM_SHA ||
       String(p.runId) !== env.UPSTREAM_RUN_ID ||
       !/^[0-9a-f]{40}$/.test(p.after || '') ||
       !/^[0-9a-f]{40}$/.test(p.before || '') ||
       !/^[1-9][0-9]*$/.test(String(p.runId || '')))
-    throw new Error('Artifact does not match the successful develop push run.');
+    throw new Error('Artifact does not match the successful experimental push run.');
   return p;
 }
 function main() {
@@ -95,13 +95,13 @@ function main() {
   const list = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
   if (provenance.before !== '0'.repeat(40))
     command('git', ['merge-base','--is-ancestor',provenance.before,provenance.after]);
-  command('git', ['merge-base','--is-ancestor',provenance.after,'origin/develop']);
+  command('git', ['merge-base','--is-ancestor',provenance.after,'origin/experimental']);
   const commits = pushedCommits(provenance.before, provenance.after);
   if (!Array.isArray(list) || list.length !== commits.length ||
-      list.some((entry, i) => entry.sha !== commits[i])) throw new Error('Artifact commits do not match the develop push.');
+      list.some((entry, i) => entry.sha !== commits[i])) throw new Error('Artifact commits do not match the experimental push.');
   const targets = list.map(item => validateTarget(item, directory));
   for (const t of targets) {
-    command('git', ['merge-base','--is-ancestor',t.sha,'origin/develop']);
+    command('git', ['merge-base','--is-ancestor',t.sha,'origin/experimental']);
     console.log(t.sha + ': ' + publishTarget(t, apiFor(repo)));
   }
 }

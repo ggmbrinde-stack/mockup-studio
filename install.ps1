@@ -456,6 +456,7 @@ installer again.
     'agent-daemon.json',
     'agent-log.txt',
     'log.txt',
+    '*.local.json', # per-PC credentials never come from a package; the installed ones are carried over below
     '*.zip',
     '*.cmd',
     '*.md',
@@ -598,6 +599,9 @@ installer again.
     $backupRc = $LASTEXITCODE
     if ($backupRc -eq 2) { Note 'WARNING: existing installation is damaged; no validated backup was saved.' 'Yellow' }
     elseif ($backupRc -ne 0) { throw 'Could not save a validated backup; current panel was kept.' }
+    # Keep per-PC credentials (*.local.json, e.g. agent\notion-report.local.json) across repair and reinstall.
+    & robocopy $Dest $Candidate *.local.json /S /XJ /R:1 /W:1 /NFL /NDL /NP /XD node_modules agent-downloads agent-debug vectorizer-profile | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Could not keep local settings (robocopy exit $LASTEXITCODE); current panel was kept." }
   }
   if (Test-Path -LiteralPath $Dest) { Move-Item -LiteralPath $Dest -Destination $Backup }
   try {

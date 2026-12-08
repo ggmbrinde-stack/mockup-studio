@@ -2,7 +2,7 @@ name: Validate commit build
 
 on:
   pull_request:
-    branches: [main, develop]
+    branches: [main, experimental]
 
 permissions:
   contents: read

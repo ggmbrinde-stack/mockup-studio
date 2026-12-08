@@ -283,10 +283,16 @@ fs.readFileSync = function (p, ...rest) {
   for (let i = 1; i <= 6; i++) { write(path.join(store, 'old-' + i), 'updater-backup.json', '{}'); pause(); }
   write(path.join(store, 'installer'), 'keep.txt', 'installer store');
   write(path.join(store, 'no-manifest'), 'keep.txt', 'not an updater backup');
+  // A per-PC credential (fake value) lives only in the live install: /MIR must not delete it, backups must not copy it.
+  const cred = path.join(dest, 'agent', 'notion-report.local.json'), credBytes = '{"fixture":"not a real token"}';
+  const credKept = (when) => assert.equal(fs.readFileSync(cred, 'utf8'), credBytes, 'local credential kept after ' + when);
+  write(dest, 'agent/notion-report.local.json', credBytes);
   let r = shell(ps, args(src, dest, backup, status, '3.0.7', 'apply', shaA));
   if (r.status !== 0) console.error('APPLIER:', r.stderr, r.stdout, fs.existsSync(status) ? fs.readFileSync(status, 'utf8') : 'no status');
   assert.equal(r.status, 0, r.stderr || r.stdout);
   assert.equal(JSON.parse(fs.readFileSync(status)).state, 'done');
+  credKept('apply');
+  assert(!fs.existsSync(path.join(backup, 'agent', 'notion-report.local.json')), 'backup never copies a local credential');
   assert.deepEqual(fs.readdirSync(store).sort(), ['3.0.6-one', 'installer', 'no-manifest', 'old-3', 'old-4', 'old-5', 'old-6'],
     'retention keeps the newest 5 updater backups and nothing else is touched');
   console.log('ok retention after apply keeps the newest 5 updater backups');
@@ -349,6 +355,7 @@ fs.readFileSync = function (p, ...rest) {
   assert.equal(outcome.report.liveTouched, true);
   assert.equal(updater.validateBackup(outcome.report.backup).commit, shaA);
   assert.equal(updater.installedIdentity(dest).commit, shaA);
+  credKept('rollback');
   const bothFail = altered('fail-both', 'Copy-Tree $Source $Dest', "throw 'test apply copy failure'");
   fs.writeFileSync(bothFail, fs.readFileSync(bothFail, 'utf8').replace('Copy-Tree $Backup $Dest', "throw 'test rollback failure'"));
   outcome = run(bothFail, 'rollback-failure');
@@ -368,6 +375,7 @@ fs.readFileSync = function (p, ...rest) {
   assert.equal(outcome.result.status, 0, outcome.result.stderr);
   assert.equal(outcome.report.state, 'restored');
   assert.equal(outcome.report.restart, true);
+  credKept('restore');
   assert.equal(updater.validateBackup(outcome.report.backup).commit, shaA);
 
   const failRestore = altered('fail-restore', 'Copy-Tree $Source $Dest', "Copy-Tree $Source $Dest; throw 'test interrupted restore'");
@@ -412,11 +420,19 @@ fs.readFileSync = function (p, ...rest) {
   console.log('ok concurrent update rejects locked attempt without touching live install');
 
   const archive = path.join(base, 'worktree-build.zip');
-  require('./make-release-zip.cjs').build(archive, { commit: shaA, date });
+  // Plant a fake per-PC credential so the exclusion check below holds on a clean checkout too.
+  // Unique name and 'wx': it can never overwrite a real credential; removed right after packaging.
+  const planted = path.join(root, 'agent', 'test-updater-' + process.pid + '.local.json');
+  fs.writeFileSync(planted, '{"fixture":"not a real token"}', { flag: 'wx' });
+  try { require('./make-release-zip.cjs').build(archive, { commit: shaA, date }); }
+  finally { fs.rmSync(planted, { force: true }); }
   const unpacked = path.join(base, 'worktree-package');
   fs.mkdirSync(unpacked);
   packed = cp.spawnSync('tar', ['-xf',archive,'-C',unpacked], { encoding:'utf8' });
   assert.equal(packed.status, 0, packed.stderr);
+  const listing = cp.spawnSync('tar', ['-tf', archive], { encoding:'utf8' });
+  assert.equal(listing.status, 0, listing.stderr);
+  assert(!/\.local\.json$/im.test(listing.stdout), 'release archive never contains a local credential');
   for (const rel of ['agent/update.js','agent/update-applier.ps1','agent/update-request-lock.ps1','agent/hidden-launcher.exe','host/agent.jsx','dist/index.html','agent/signin-check.js','agent/daemon/fingerprint.js',
     ...fs.readdirSync(path.join(root, 'dist/assets')).filter(n => n.endsWith('.js')).map(n => 'dist/assets/' + n)]) {
     assert(fs.readFileSync(path.join(unpacked, rel)).equals(fs.readFileSync(path.join(root, rel))), 'packaged source parity: ' + rel);

@@ -7,6 +7,13 @@ const os = require('os');
 const cp = require('child_process');
 const assert = require('assert');
 const root = path.resolve(__dirname, '..');
+// Install and restore refuse while Illustrator runs, so the result would say nothing about the code.
+if (/Illustrator\.exe/i.test(cp.spawnSync('tasklist', ['/FI', 'IMAGENAME eq Illustrator.exe', '/NH'], { encoding: 'utf8' }).stdout || '')) {
+  console.error('BLOCKED: Illustrator is running. Close it and re-run; no fixture was created.');
+  process.exit(1);
+}
+// Never copy a real per-PC credential into a fixture.
+const notLocal = p => !p.includes('node_modules') && !/\.local\.json$/i.test(p);
 // Versions derive from the manifest, so a release bump does not break this test.
 const [current, older, newer] = (() => {
   const [M, m, p] = /ExtensionBundleVersion="(\d+)\.(\d+)\.(\d+)"/.exec(fs.readFileSync(path.join(root, 'CSXS', 'manifest.xml'), 'utf8')).slice(1).map(Number);
@@ -42,11 +49,16 @@ const ps = process.env.SystemRoot + '\\System32\\WindowsPowerShell\\v1.0\\powers
 const helper = path.join(src, 'installer-maintenance.ps1');
 const runtime = ['CSXS', 'dist', 'css', 'host', 'js', 'modules', 'agent'];
 for (const dir of runtime) {
-  fs.cpSync(path.join(root, dir), path.join(src, dir), { recursive: true,
-    filter: p => !p.includes('node_modules') });
-  fs.cpSync(path.join(src, dir), path.join(dest, dir), { recursive: true,
-    filter: p => !p.includes('node_modules') });
+  fs.cpSync(path.join(root, dir), path.join(src, dir), { recursive: true, filter: notLocal });
+  fs.cpSync(path.join(src, dir), path.join(dest, dir), { recursive: true, filter: notLocal });
 }
+// Fake credentials: the installer source must never win over the one already installed.
+const credRel = path.join('agent', 'notion-report.local.json');
+const installedCred = '{"fixture":"installed, not a real token"}';
+fs.writeFileSync(path.join(src, credRel), '{"fixture":"source, must not be installed"}');
+fs.writeFileSync(path.join(dest, credRel), installedCred);
+const credKept = when => assert.equal(fs.readFileSync(path.join(dest, credRel), 'utf8'), installedCred, 'installed credential kept after ' + when);
+const noCredIn = dir => assert(!fs.readdirSync(dir, { recursive: true }).some(n => /\.local\.json$/i.test(String(n))), 'no credential copied into ' + dir);
 fs.cpSync(path.join(root, 'agent', 'node_modules'), path.join(dest, 'agent', 'node_modules'), { recursive: true });
 assert(fs.existsSync(path.join(fixtureModules, 'puppeteer-core', 'package.json')), 'local dependency fixture missing');
 fs.copyFileSync(path.join(root, 'index.html'), path.join(src, 'index.html'));
@@ -83,6 +95,7 @@ try {
   assert.equal(r.code, 0, r.out);
   const previous = backupNames()[0]; assert(previous, 'backup created');
   assert(fs.existsSync(path.join(backups, previous, 'installer-backup.json')));
+  noCredIn(path.join(backups, previous)); credKept('backup');
   r = run(helper, ['-Action', 'Check']); assert(r.out.includes('Healthy:') || !debugOn, r.out.slice(-1000));
   const warmInfo = path.join(work, 'agent-daemon.json');
   fs.writeFileSync(warmInfo, JSON.stringify({ pid: process.pid, port: 1 }));
@@ -94,6 +107,9 @@ try {
   r = run(path.join(src, 'install.ps1'), ['-Clean']);
   assert.equal(r.code, 0, r.out.slice(-2000));
   assert(fs.readFileSync(manifest, 'utf8').includes(current), 'repaired with bundled build');
+  credKept('repair (install.ps1 -Clean)');
+  r = run(helper, ['-Action', 'Check']);
+  assert(!/local\.json/i.test(r.out), 'check does not flag a local credential: ' + r.out.slice(-800));
   assert.equal(backupNames().length, 1, 'damaged installation not saved as validated backup');
   const batchFile = path.join(dest, 'host', 'batch.jsx');
   const batchOriginal = fs.readFileSync(batchFile);
@@ -103,9 +119,16 @@ try {
   r = run(helper, ['-Action', 'Backup', '-AllowInvalidSource']);
   assert.equal(r.code, 2, 'corrupt non-required runtime is not validated as backup: ' + r.out.slice(-1200));
   fs.writeFileSync(batchFile, batchOriginal);
+  // A backup made before this rule may hold and list a credential: it still verifies and never wins.
+  const legacyMeta = path.join(backups, previous, 'installer-backup.json');
+  const meta = JSON.parse(fs.readFileSync(legacyMeta, 'utf8'));
+  meta.files['agent/notion-report.local.json'] = 'f'.repeat(64);
+  fs.writeFileSync(legacyMeta, JSON.stringify(meta, null, 2));
+  fs.writeFileSync(path.join(backups, previous, credRel), '{"fixture":"legacy backup copy"}');
   r = run(helper, ['-Action', 'Restore', '-BackupId', previous]);
   assert.equal(r.code, 0, r.out);
   assert(fs.readFileSync(manifest, 'utf8').includes(older), 'previous version restored');
+  credKept('restore');
   assert.equal(fs.readFileSync(path.join(work, 'keep.txt'), 'utf8'), 'artwork and profile sentinel');
   const interrupted = path.join(app,'Adobe','CEP','extensions','.mockup-restore-old-test');
   fs.renameSync(dest,interrupted);

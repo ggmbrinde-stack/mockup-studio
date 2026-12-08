@@ -35,7 +35,7 @@ try {
     $from = Join-Path $Repo $dir
     $to = Join-Path $stage $dir
     if (-not (Test-Path -LiteralPath $from)) { throw "Missing runtime folder: $from" }
-    & robocopy $from $to /E /XJ /NFL /NDL /NP /R:1 /W:1 /XD node_modules agent-downloads agent-debug vectorizer-profile /XF *.md *.zip *.log agent-status*.json agent-daemon.json | Out-Null
+    & robocopy $from $to /E /XJ /NFL /NDL /NP /R:1 /W:1 /XD node_modules agent-downloads agent-debug vectorizer-profile /XF *.md *.zip *.log agent-status*.json agent-daemon.json *.local.json | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed for $dir with exit code $LASTEXITCODE" }
   }
   Copy-Item -LiteralPath (Join-Path $Repo 'index.html') -Destination $stage
