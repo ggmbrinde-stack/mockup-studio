@@ -9,7 +9,7 @@
     "Tickets and Docs"
   ],
   "roles": [
-    { "role": "Boss", "area": "Global", "model": "opus", "effort": "high", "file": null, "session": "standing" },
+    { "role": "Boss", "area": "Global", "model": "opus", "effort": "high", "file": null, "session": "on demand" },
     { "role": "Command Center", "area": "Global", "model": "opus", "effort": "medium", "file": null, "session": "standing" },
     { "role": "Coding", "area": "Coding", "model": "sonnet", "effort": "medium", "file": ".claude/agents/coder.md", "session": "standing" },
     { "role": "Complex Coding", "area": "Coding", "model": "opus", "effort": "high", "file": ".claude/agents/coder.md", "session": "standing" },

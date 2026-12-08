@@ -1,5 +1,16 @@
 # Bug reports (local feature implemented; remote sending disabled)
 
+> **Decision 2026-12-07/08 (user):** reports go automatically to the Notion database "Mockup Studio · Bug reports"
+> (Global System/Backend › Projects) through an insert-only Notion integration. The repo is public, so the key ships
+> only encrypted: `agent/notion-report.enc.json` (AES-256-GCM, scrypt, committed). A 6-word team password unlocks it
+> into `agent/notion-report.local.json` (gitignored; never in Git, the CMD, the update ZIP or a backup; updates,
+> repair and restore keep it). Everything runs from the CMD menu, **Error reports**: Status, Unlock (team password),
+> Admin: Set up team key (asks REPLACE if one exists; exports a copy to the repo's `agent/`), Forget key on this PC.
+> The logic lives in `agent/bug-reports.js` (`--status`, `--unlock`, `--forget`, `--setup [--export <dir>]`); the
+> panel can also unlock in Settings › Bug reports. A new setup means a new team password and a CMD rebuild.
+> This replaces the endpoint/auth requirements below; redaction, the notice, rate limits and background-only
+> sending still apply.
+
 The React panel now shows **Bug reports** with an EN/PT notice, local list, details, delete control and saved preference. Host `reports.jsx` creates redacted reports after terminal vectorization or daemon failures and after cancellation, under `Documents\VectorizerBridge\bug-reports`. It writes a temporary file and renames it, retaining at most 20 reports or 30 days. The panel never reads artwork to prepare reports. The sender interface in `agent/bug-reports.js` is **not invoked by the installed runtime**, and the current preference cannot authorize a destination that has not been specified.
 
 The disposable checker `node tools/test-bug-reports.cjs` runs the actual host report functions against a fake Illustrator/File API and exercises the Node sender against local mock responses. It tests consent, revoked/older reports, redaction, atomic writes, retention, cancellation codes, receipts, retries, endpoint allowlisting and size limits. `tools/test-vectorization.cjs` also asserts failure stage/code events without changing placement semantics. Neither checker is a real Illustrator or TLS endpoint test.

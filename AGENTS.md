@@ -29,7 +29,7 @@ Current release: **3.0.8**. `CSXS/manifest.xml` (bundle and both extensions), `m
 - **Repository:** `C:\Users\User\Videos\GGM\repos\mockup-studio\`, remote `ggmbrinde-stack/mockup-studio`.
 - **Branches:** `experimental` is the everyday branch. `main` holds tested releases only (tags like
   `3.0.7`, no `v`) and is all colleagues get; merges, tags and releases belong to the Release session.
-  The commit-build workflows target a nonexistent `develop`, so pushes start no CI (Installer task).
+  The commit-build workflows run on pushes to `experimental` (build only; publishing stays off).
 - **Installed CEP copy:** `%APPDATA%\Adobe\CEP\extensions\com.bestofgifts.vectorizerbridge\`
 - **Runtime/user data (never in Git):** `%USERPROFILE%\Documents\VectorizerBridge\` (downloads, status
   and daemon files, logs, debug, browser profile, backups, Magnific results, bug reports).
@@ -93,7 +93,7 @@ Current release: **3.0.8**. `CSXS/manifest.xml` (bundle and both extensions), `m
   backup files or temp ZIPs (`.gitignore` enforces this). Consumers get agent dependencies through
   `npm install --omit=dev`, which `install.ps1` runs for them.
 - **Publishing:** `commit-build-publish.yml` stays disabled until `COMMIT_BUILD_PUBLISH_ENABLED=true` is
-  set on purpose (`docs/PUBLISHING_SECURITY.md`). Never push `develop`, tag or release without explicit approval.
+  set on purpose (`docs/PUBLISHING_SECURITY.md`). Never tag or release without explicit approval.
 - **Paid services:** Magnific runs and any vectorizer.ai API use cost money; offline/fake checks only
   unless the user approves a paid run.
 - **Locale keys:** every `t()` key exists in both `modern-ui/src/locales/en.ts` and `pt.ts` (`verify` checks).
@@ -111,11 +111,11 @@ and reports once. Specialists are sessions in this checkout (sidebar section `Mo
 `Mockup Studio · <Role>`; a fresh one learns its role only from its first message, which names it.
 Briefs go by `SendMessage` (`notify_when_idle` may expire silently; the report is the signal); the user
 can chat with any session. Never use the Agent tool for project work; only a quick read-only lookup
-whose result goes into your own report. Nobody messages the Boss unless the user says so.
+whose result goes into your own report. Nobody messages the Global Boss or a Boss unless the user says so.
 
 | Session (`Mockup Studio · …`) | Area | Role file | Model | Effort | Job |
 |---|---|---|---|---|---|
-| Boss | Global | (none) | Opus 5.5 | high | Sets up and audits this system with the user; nobody else messages it |
+| Boss | Global | (none) | Opus 5.5 | high | On demand: a deep decision inside this project. The Global Boss, outside this repo, oversees all projects |
 | Command Center | Global | (this file) | Opus 5.5 | medium | Talks to the user, plans, briefs, verifies, reports; small fixes |
 | Coding | Coding | `coder.md` | Sonnet 5.5 | medium | Tests, scripts, small fixes (QA 1-2) |
 | Complex Coding | Coding | `coder.md` | Opus 5.5 | high | `host/`, `agent/`, placement, batch (QA 3) |
@@ -128,7 +128,7 @@ whose result goes into your own report. Nobody messages the Boss unless the user
 
 `.claude/team.json` holds the same list for the team board; keep both in step. Every role reads its
 own block in `SKILLS.md` (the map) before its first task and loads nothing from its "Do not load" list.
-At most the Boss, the Command Center and one specialist are live; archive on-demand roles once accepted.
+At most the Command Center and one specialist are live (the Global Boss lives outside this project); archive on-demand roles once accepted.
 
 **Token budget:** small fixes stay in the Command Center; one specialist works at a time; briefs give
 file paths and done-when, never pasted code or transcripts. **Renew, do not keep compacting:** renew

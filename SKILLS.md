@@ -11,7 +11,7 @@ Three lists per role:
 - **Only when asked:** use when the brief or the user names it.
 - **Do not load:** leave it alone, even if it is available in the session.
 
-## Boss
+## Boss (on demand)
 
 - **Use:** `AGENTS.md`, `.claude/team.json`, the session list. Talks to the user only.
 - **Only when asked:** `claude-md-management`, `claude-code-setup` (setup and audits of this system).

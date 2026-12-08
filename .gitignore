@@ -34,3 +34,6 @@ desktop.ini
 
 # Role handoffs (Claude Code sessions); written by /handoff role.
 /coordination/
+
+# Notion insert-only credential for automatic bug reports: never commit (user decision 2026-12-07).
+*.local.json

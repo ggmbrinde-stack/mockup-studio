@@ -71,8 +71,8 @@ proposed Performance tool. Focus now: the export block, measured first.
   card (none since 3.0.2; re-point the whats-new suite to `modern-ui/src/locales`) and the Drime CMD.
 - **Colleague bug reports:** local only today; remote sending needs an approved destination (email,
   GitHub issue or Notion). See `docs/BUG_REPORT_PLAN.md`.
-- **Commit-build CI:** the three workflows target a nonexistent `develop`; remove them or retarget to
-  `experimental` (owner-only channel). See `docs/PUBLISHING_SECURITY.md`.
+- **Commit-build CI:** retargeted to `experimental` (2026-12-07, build only; publishing stays off). See
+  `docs/PUBLISHING_SECURITY.md`.
 - Plan item 9 (remember the owner's update channel) was skipped; revisit only if wanted.
 
 ## 3. Features

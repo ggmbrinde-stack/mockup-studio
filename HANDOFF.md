@@ -1,86 +1,73 @@
 # Mockup Studio: Handoff
 
-Checkpoint **2026-12-07** (fresh Command Center). Older checkpoints live in Git history and
+Checkpoint **2026-12-08** (Command Center). Older checkpoints live in Git history and
 `docs/archive/HANDOFF_2026-12-02.md`. Goal and plan: `docs/ROADMAP.md`; speed work: `docs/PERFORMANCE_PLAN.md`.
 
-## Current state (checked 2026-12-07)
+## Current state (checked 2026-12-08)
 
-- Branch `experimental`: team system (`2a6dee8`) and quick wins committed on top of `92deef4`, not
-  pushed. `main` = tag `3.0.8` (reported 2026-12-04). Version 3.0.8. Panel bundle: `dist/assets/index-zPKPXd5h.js`.
-- Uncommitted: only `tmp/` (an unreviewed side CMD: never commit or ship it).
-- **Installed CEP copy matches the tree** (Installer: 42 runtime files, 0 hash mismatches; `job.js`
-  re-synced after the 90 s change, `cmp` 0). The unused old bundle `index-CH96TYT0.js` is still in the
-  installed folder; delete only with the user's OK.
-- `coordination/` is ignored by Git; `complex-coding.md` was untracked 2026-12-07 (user's yes).
-- `.installer-test-XtoTOg/` in the repo root: installer-test leftover, gitignored; delete only with OK.
-- Sessions (2026-12-07), all idle: Coding, Complex Coding, REA (started by the Command Center), Installer,
-  Reviewer, Release (started by AI Setup). REA evidence: `C:\Users\User\Videos\GGM\evidence\rea-mockup-studio\`.
+- Branch `experimental`, HEAD `c662cf4`; 3 commits not pushed (`47bb81d` quick wins, `bbb6b24` dynamic
+  workers, `c662cf4` always-warm Chrome). `main` = tag `3.0.8`. Version 3.0.8. Bundle `dist/assets/index-BMvJBAkv.js`.
+- Uncommitted (~50 entries): Briefs C-H, the CI retarget develop→experimental, the Boss-on-demand rule edits,
+  `Install-Mockup-Studio.cmd` rebuilt 2026-12-08 (SHA-256 `364d0b70…`), new `agent/notion-report.enc.json`.
+  `tmp/` is an unreviewed side CMD: never commit or ship it.
+- **Installed CEP copy matches the tree** (Installer 2026-12-08: 51 runtime files, 0 mismatches; plus
+  `bug-reports.js` re-synced by the Command Center, `cmp` 0). Old bundles still installed; user may delete.
+- **Credential:** `agent/notion-report.local.json` (plain Notion key) exists in the repo and the installed copy,
+  gitignored. Never read, print or commit it. The repo copy can go once the user agrees.
 
-## Recent work
+## Work in the tree
 
-| Change | Files | Status |
-|---|---|---|
-| Team system | `AGENTS.md`, `SKILLS.md`, `.claude/**`, `.gitignore` | Committed `2a6dee8` |
-| Vectorize quick wins 1-4 of `docs/VECTORIZE_SPEED_IDEAS.md`: stall exit on the real progress bars (90 s), stricter done signal, parked Warm Chrome page, temp doc closed off the critical path | `agent/vectorizer/job.js`, `agent/daemon/server.js`, `host/batch.jsx`, `hooks/use-batch.ts`, `hooks/use-vectorizer.ts`, tests, `dist/` | Reviewed (no blockers), installed, user-tested, committed |
-| Scoped Stop (`095622a`) | `host/agent.jsx`, `agent/run.js`, `use-vectorizer.ts` | Reviewed 2026-12-07 (no blockers; 2 rare should-fix), installed |
+| Change | Status |
+|---|---|
+| C: export overlaps upload (`VB.prepareBatch`, `exportBatchItem`) | Reviewed, user-tested 9/9 |
+| D: stop the batch on a stall (`statusBatchStalled`), max workers 2 | Reviewed, user-tested |
+| E: colleague "No download started" fix (export form, re-click, redirect, evidence) | Reviewed; no real Custom-preset test |
+| F: automatic bug reports to Notion (`agent/bug-reports.js`, `docs/BUG_REPORT_PLAN.md`) | Reviewed; no real send yet |
+| G/H: encrypted team key + CMD menu "Error reports" (status, unlock, setup, forget) | Reviewed (no blocker, 2 should-fixes done); user ran setup |
+| Installer: `*.local.json` kept by update/repair/restore, excluded from CMD/ZIP/backups; CI on `experimental` | Reviewed, tests 0 |
 
-Analysis and reviews (outside Git), notes folder
-`%APPDATA%\Claude\side-session-notes\local_1215c3e4-aa59-4e05-850b-fc3ec88a6227\`: `vectorize-flow-*.md`,
-`vectorize-speed-ideas-*.md`, `quick-wins-review.md`, `stop-fix-review.md`.
+Briefs and reviews: notes folder `%APPDATA%\Claude\side-session-notes\local_1215c3e4-aa59-4e05-850b-fc3ec88a6227\`.
 
-## Verified
+## Verified (2026-12-08 unless dated)
 
-- 2026-12-07 user test in Illustrator (log pasted in chat): 3 runs, 9/9 placed, no stall. Our own time
-  per item ~8.5 s → 5.3 s (1 item) and 3.4 s (in a batch); parked page load 2-4 ms; size check 0-1 ms;
-  Stop during export closed the temp doc. Site time 8-45 s per item, so the stall limit went to 90 s.
-- 2026-12-07 quick wins, re-run by the Command Center: build, verify, `verify-all`, `verify-host`,
-  `test-vectorization`, `test-daemon-cancel`, `test-sign-in-launcher`, `node --check`: all 0.
-
-- 2026-12-07 (this session): `node -e "JSON.parse(...team.json)"` 0; `AGENTS.md` 199 lines; every
-  role in `team.json` has an `AGENTS.md` row, a `SKILLS.md` block and an existing role file (script) 0;
-  `git check-ignore -v coordination/handoffs/x.md` 0 (`.gitignore:36`); `git diff --quiet -- CLAUDE.md
-  .claude/settings.json` 0.
-- 2026-12-05 (reported by Complex Coding, not re-run): `node tools/verify-all.cjs` 0,
-  `node ../tools/verify-host.cjs` 0, `test-vectorization` 0, `test-daemon-cancel` 0 (known timing flake),
-  `test-sign-in-launcher` 0. Real Illustrator export: 4 items 11 s → 6.2 s, PNGs byte-identical.
+- `test-bug-reports`, `verify-host`, `verify-all` 0 (Command Center and Complex Coding).
+- `test-installer-menu` against the committed rebuilt CMD, `test-maintenance`, `test-updater` 0 (Installer);
+  `test-commit-publish` 0 in PowerShell (fails in Git Bash: GNU tar path issue). CMD payload: 64 files,
+  0 hash mismatches, 0 `*.local.json`, `.enc.json` included.
+- Real console setup by the user: `.enc.json` written; repo and installed copies identical; no `ntn_`/`secret_`
+  inside; key ~49 chars. `--status` = `active`.
+- 2026-12-07: full suite incl. `test-vectorization`, `test-daemon-cancel`, `test-sign-in-launcher`,
+  `test-update-display`, `npm verify` 0; user tests 9/9 placed (2 workers: 65 s for 9).
 
 ## Not verified
 
-- The stall exit on a real stall (no stall happened in the 2026-12-07 test), and a Stop while vectorizing.
-- **The 12-05 stall ("Processamento 1%") did not occur on 2026-12-07**; cause still unproven (suspected:
-  client identity of the headless Chrome, or 2-worker bursts). Evidence: `Documents\VectorizerBridge\agent-debug\slow-vectorize-2026-12-05T17-0*`.
-- Reviewer M1 of stability step 2 (ExtendScript read share mode).
-- The team system has not yet been used by a fresh specialist session.
-
-## Where findings live (outside Git)
-
-Shared notes `%APPDATA%\Claude\side-session-notes\local_d8f60ab2-cb43-4d7d-b5d8-3a2d2ad1bf0e\`:
-`vectorizer-ai-study-2026-12-05.md`, `stability-audit-2026-12-05.md`, `speed-and-bugs-analysis-2026-12-04.md`.
+- Unlock with the team password on a real console (user may test: Forget, then Unlock).
+- One real report to Notion (needs the user's yes; adds a row).
+- The rebuilt CMD as a real install; an update from 3.0.8 (Installer's disposable test, at release).
+- A real Custom-preset export (colleague bug); REA capture of the export page (one upload, user OK).
+- The 12-05 stall cause; Reviewer M1 (ExtendScript read share mode).
 
 ## Decisions to preserve
 
-- Reliability and speed of the vectorize pipeline before features (user, 2026-12-05).
-- Never lower image quality or size to save time; no document kept open between batches (2026-12-05).
-- The vectorizer.ai study stays read-only; no extra uploads without the user's OK (risk of a block).
-- **Identity fix is stopped by the user** (2026-12-07); do not resume it without the user's word.
-- Team system as in BOG Studio; no subagents for project work (user, 2026-12-07).
-- Colleagues get only `main`/stable builds. Work happens in this checkout. English only. `dist/` is
-  committed; the installer stays one `.cmd`; publishing stays disabled; no tags or releases unasked.
+- Reliability and speed before features; never lower image quality; no document kept open between batches.
+- Identity fix stopped by the user (2026-12-07). Max workers 2 (2026-12-07). Stall = stop the batch.
+- **Repo is public:** the Notion key ships only encrypted; the team password never goes in Git, chat or
+  tickets. A new setup = new password + CMD rebuild. Everything key-related runs from the CMD menu (2026-12-08).
+- Colleagues get only `main`/stable. Work in this checkout. English only. `dist/` committed; one `.cmd`
+  installer; publishing disabled; no tags or releases unasked. No subagents for project work.
 
 ## Open decisions (user)
 
-1. Push the quick-wins commit on `experimental`.
-2. Next speed step from `docs/VECTORIZE_SPEED_IDEAS.md` (proposed: overlap export with upload; reuse SVG for repeats).
-3. Batch behaviour after a stalled item: keep uploading the rest (today) or stop the batch.
-4. Workers: the user's setting is 2; parallel jobs took 42-45 s on 2026-12-07. Identity fix stays stopped.
-5. Older items: commit-build CI target, README wording, `INSTALL.md` language, versioning `..\design\`
-   and `..\tools\`, bug report endpoint, branch protection; Org Manager team board for this folder.
+1. Commit and push `experimental`; then release 3.0.9 to `main` (version bump means a CMD rebuild).
+2. Keep or remove the panel's team-password field (kept for now).
+3. Later Reviewer nits: double download on re-click, evidence clean-up, Stop during the 120 s wait,
+   closed-document names, consent for old opt-ins, no HTTPS_PROXY; 2 rare Stop cases (`stop-fix-review.md`).
 
 ## Next action
 
-1. With the user's yes: push `experimental` (Command Center).
-2. The speed step the user picks: Complex Coding builds, Reviewer checks, Installer syncs, user tests.
-3. Reviewer should-fix items left for later: 2 rare Stop cases (`stop-fix-review.md`).
+1. With the user's yes: commit `experimental` in logical commits and push (Command Center).
+2. Release 3.0.9 (Release session, each step with the user's yes; Installer rebuilds the CMD after the bump).
+3. With the user's yes: one real Notion test report; delete the repo's plain `.local.json`.
 
 ## First message for a fresh session of each role
 
@@ -141,7 +128,7 @@ SKILLS.md and coordination/handoffs/documentation.md if it exists. Then list wha
 for a brief. No subagents.
 ```
 
-The Boss is the AI Setup session; it is set up by the user, not from this file.
+The project Boss is on demand only; the Global Boss lives outside this repo. Neither is started from this file.
 
 ## Resume
 
