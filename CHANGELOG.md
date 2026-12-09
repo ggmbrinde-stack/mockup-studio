@@ -1,5 +1,15 @@
 # Changelog — Mockup Studio
 
+## 3.0.10 — 2026-12-09
+
+### Fixed
+- **Error reports work again.** A host script error stopped reports from being sent. Settings › Error reports now shows a status line with a coloured dot, so you can see at a glance whether reports are on and working.
+- **"Warm Chrome record is unreadable" is fixed.** The panel now reads the Warm Chrome record even when it was saved with a byte-order mark, retries the save for longer, and writes the start record in one safe step. If the record is broken and no Chrome is using the profile, it is set aside as `agent-daemon.json.bad-<time>` and Warm Chrome starts fresh.
+- **Vectorize waits while Illustrator is saving.** If Illustrator is busy (for example during Ctrl+S), the batch waits up to 2 minutes and then starts by itself, instead of risking an Illustrator crash.
+
+### Known
+- Vectorizing during Ctrl+S has not yet been tested in a real Illustrator. Please report it if Illustrator still misbehaves while saving.
+
 ## 3.0.9 — 2026-12-08
 
 ### Faster

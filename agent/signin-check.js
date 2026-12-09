@@ -9,7 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { SITE, UA, writeStatus, parseArgs, launch } = require('./lib');
+const { SITE, UA, writeStatus, parseArgs, launch, readJsonFile } = require('./lib');
 const { isLoginPage, isSiteHost } = require('./job');
 
 const RESULTS = ['signedIn', 'signedOut', 'unknown'];
@@ -75,7 +75,7 @@ async function runCheck({ profile, work }, deps = {}) {
   const infoPath = path.join(work, 'agent-daemon.json');
   if (fs.existsSync(infoPath)) {
     let info = null;
-    try { info = JSON.parse(fs.readFileSync(infoPath, 'utf8')); } catch (e) { }
+    try { info = readJsonFile(infoPath); } catch (e) { }
     if (!info || !info.port || !info.token) return unknown('Warm Chrome is starting or stopping');
     try {
       const r = await (deps.askDaemon || askDaemon)(info);

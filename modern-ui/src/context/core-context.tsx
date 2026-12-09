@@ -161,6 +161,8 @@ const STATUS_MINI_KEY: Record<string, string> = {
   statusLoadingHost: "statusLoadingHostMini",
   statusHostError: "statusHostErrorMini",
   statusExporting: "statusExportingMini",
+  statusHostBusy: "statusHostBusyMini",
+  statusHostStillBusy: "statusHostStillBusyMini",
   statusUploading: "statusUploadingMini",
   statusVectorizing: "statusVectorizingMini",
   statusResult: "statusResultMini",
@@ -192,6 +194,8 @@ const STATUS_TONE: Record<string, string> = {
   statusVectorizing: "accent",
   statusPlaced: "success",
   statusLoginRequired: "warning",
+  statusHostBusy: "warning",
+  statusHostStillBusy: "warning",
   statusAgentError: "danger",
   statusHostError: "danger",
 };

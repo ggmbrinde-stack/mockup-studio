@@ -103,7 +103,7 @@ VB.reportEvent = function (encoded) {
   try {
     var source = VB.fromJSON(decodeURIComponent(String(encoded || "")));
     var dir = VB._reportFolder(); if (!dir) return VB.toJSON({ ok: false });
-    var features = { vectorize: 1, daemon: 1 }, stages = { export: 1, bounds: 1, launch: 1, agent: 1, placement: 1, daemon_start: 1, daemon_stop: 1, cancellation: 1 },
+    var features = { vectorize: 1, daemon: 1 }, stages = { "export": 1, bounds: 1, launch: 1, agent: 1, placement: 1, daemon_start: 1, daemon_stop: 1, cancellation: 1 },
       codes = { failed: 1, skipped: 1, empty_bounds: 1, no_status: 1, no_svg: 1, timeout: 1, login_required: 1, doc_changed: 1, cancelled: 1, stop_failed: 1 };
     var feature = VB._reportSafe(source.feature, features, "vectorize"), stage = VB._reportSafe(source.stage, stages, "agent"), code = VB._reportSafe(source.code, codes, "failed");
     if (stage === "cancellation") { code = "cancelled"; feature = "vectorize"; }

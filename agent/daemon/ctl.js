@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
-const { parseArgs, writeJsonAtomic } = require('../core/lib');
+const { parseArgs, writeJsonAtomic, readJsonFile, setAsideUnreadableRecord } = require('../core/lib');
 const { isStale } = require('./fingerprint');
 
 function infoPathFor(args) {
@@ -17,7 +17,7 @@ function infoPathFor(args) {
   return work ? path.join(work, 'agent-daemon.json') : '';
 }
 
-function readInfo(p) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return null; } }
+function readInfo(p) { try { return readJsonFile(p); } catch (e) { return null; } }
 function alive(pid) {
   const n = Number(pid);
   if (!Number.isSafeInteger(n) || n <= 0) return false;
@@ -60,7 +60,7 @@ async function main() {
   const cmd = (process.argv[2] && !process.argv[2].startsWith('--')) ? process.argv[2] : (args.cmd || '');
   const ip = infoPathFor(args);
   if (!ip) throw new Error('missing --work/--profile/--info');
-  const info = readInfo(ip);
+  let info = readInfo(ip);
 
   if (cmd === 'status') {
     if (!info || !info.port) { console.log(JSON.stringify({ ok: false, state: 'stopped' })); return; }
@@ -124,7 +124,13 @@ async function main() {
     const profile = args.profile;
     const work = args.work || path.dirname(profile);
     if (!profile) throw new Error('missing --profile');
-    if (!info && fs.existsSync(ip)) { console.log(JSON.stringify({ ok: false, state: 'profile-unknown' })); process.exitCode = 1; return; }
+    if (!info && fs.existsSync(ip)) {
+      // An unreadable record: move it aside only when no daemon or Chrome can own the profile.
+      const healed = await setAsideUnreadableRecord(ip, profile);
+      info = readInfo(ip);
+      // readable: another caller healed it meanwhile; the record it left goes through the normal checks below.
+      if (!healed.healed && !(healed.readable && info)) { console.log(JSON.stringify({ ok: false, state: 'profile-unknown', message: healed.message })); process.exitCode = 1; return; }
+    }
     let workers = parseInt(args.workers, 10);
     if (!isFinite(workers) || workers < 1) workers = 1;
     if (workers > 4) workers = 4;
@@ -173,11 +179,22 @@ async function main() {
       detached: true, stdio: 'ignore', cwd: __dirname, windowsHide: true
     });
     child.unref();
-    fs.writeFileSync(ip, JSON.stringify({ time: Date.now(), pid: child.pid, profile, state: 'starting', workers }));
+    // The reservation above stays the start lock; the child's pid goes in through tmp + rename, so a
+    // reader (run.js, the host) never sees this record empty or half-written. A failed write must not
+    // end ctl: the reservation would keep ctl's dead pid while the server runs on, and the next start
+    // would take it for dead and launch a second server. Retry while the record is still ours.
+    const pidRecord = () => ({ time: Date.now(), pid: child.pid, profile, state: 'starting', workers });
+    let pidWritten = false;
+    try { writeJsonAtomic(ip, pidRecord()); pidWritten = true; } catch (e) { }
     // wait briefly for info file
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 200));
+      if (!pidWritten) {
+        const own = readInfo(ip);
+        if (own && own.pid !== process.pid) pidWritten = true; // the server published its record
+        else if (own) { try { writeJsonAtomic(ip, pidRecord()); pidWritten = true; } catch (e) { } }
+      }
       const ni = readInfo(ip);
       if (ni && ni.port && ni.pid === child.pid) { console.log(JSON.stringify(Object.assign({ ok: true, state: 'starting', port: ni.port, pid: ni.pid, workers: ni.workers || workers }, restarted ? { message: restarted } : {}))); return; }
     }

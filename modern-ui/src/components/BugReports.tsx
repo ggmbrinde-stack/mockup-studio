@@ -79,6 +79,17 @@ export function TeamUnlock({ keyState, onUnlocked }: { keyState: KeyState; onUnl
   );
 }
 
+/* One line that says where error reports stand on this PC. Order: host problem, switched off, locked, on. */
+export function reportsStatus(hostOk: boolean, loaded: boolean, failed: boolean, enabled: boolean, key: string) {
+  if (!hostOk || failed) return { id: "notReady", key: "reportsStatusNotReady", color: "var(--danger)" };
+  if (!loaded) return null;
+  if (!enabled) return { id: "off", key: "reportsStatusOff", color: "var(--text-muted)" };
+  if (key === "locked") return { id: "locked", key: "reportsStatusLocked", color: "var(--warning)" };
+  if (key === "active") return { id: "on", key: "reportsStatusOn", color: "var(--success)" };
+  return { id: "local", key: "reportsStatusLocal", color: "var(--success)" };
+}
+function pendingText(t: (k: string) => string, n: number) { return n > 0 ? " · " + t("reportsStatusPending").replace("{count}", String(n)) : ""; }
+
 export function BugReports() {
   const { actions } = useCore();
   const { hostOk, evalJsx, parseResult } = useHost(actions.t);
@@ -87,15 +98,23 @@ export function BugReports() {
   const [selected, setSelected] = useState("");
   const [error, setError] = useState(false);
   const [keyState, setKeyState] = useState<KeyState>({ state: "" });
+  // Status line inputs: a missing or unparsable VB.reportList result, or a failed VB.reportKeyState (reports.jsx
+  // did not load). A plain reportList {ok:false} (say, an unreadable report folder) only shows the reportsError alert.
+  const [listLoaded, setListLoaded] = useState(false);
+  const [listBroken, setListBroken] = useState(false);
+  const [keyFailed, setKeyFailed] = useState(false);
   const refresh = useCallback(() => {
     if (!hostOk) return;
     evalJsx("VB.reportList()", (result: string) => {
       const r = parseResult(result);
       if (r.ok) { setRows(Array.isArray(r.reports) ? r.reports : []); setEnabled(!!r.enabled); setError(false); }
       else setError(true);
+      setListBroken(!r.ok && r.error === "badResponse");
+      setListLoaded(true);
     });
     evalJsx("VB.reportKeyState ? VB.reportKeyState() : ''", (result: string) => {
       const r = parseResult(result);
+      setKeyFailed(!r.ok);
       setKeyState(r.ok && typeof r.state === "string" ? { state: r.state, node: String(r.node || ""), script: String(r.script || "") } : { state: "" });
     });
   }, [hostOk, evalJsx, parseResult]);
@@ -128,9 +147,14 @@ export function BugReports() {
   // Reports saved while the key was locked go out right after unlocking.
   const unlocked = () => { refresh(); evalJsx("VB.reportSend ? VB.reportSend() : ''", () => { }); };
   const pending = rows.filter(r => r.delivery === "pending").length;
+  const status = reportsStatus(hostOk, listLoaded, listBroken || keyFailed, enabled, keyState.state);
   return (
     <details className="panel" id="bugReportsBox" onToggle={refresh}>
       <summary className="panelTitle">{actions.t("reportsTitle")}</summary>
+      {status && <div className="field" id="reportsStatus" role="status" data-status={status.id} style={{ display: "flex", alignItems: "flex-start", gap: "var(--space-2)", fontWeight: 600 }}>
+        <span aria-hidden="true" style={{ flex: "none", width: 10, height: 10, marginTop: 4, borderRadius: "50%", background: status.color }} />
+        <span style={{ overflowWrap: "anywhere" }}>{actions.t(status.key)}{status.id === "on" || status.id === "local" ? pendingText(actions.t, pending) : ""}</span>
+      </div>}
       <div className="hint">{actions.t("reportsNotice")}</div>
       <div className="hint">{actions.t("reportsDestination")}</div>
       <div className="field">
@@ -139,8 +163,7 @@ export function BugReports() {
           <span>{actions.t("reportsConsent")}</span>
         </label>
       </div>
-      <TeamUnlock keyState={keyState} onUnlocked={unlocked} />
-      <div className="hint">{actions.t("reportsState").replace("{count}", String(pending)).replace("{state}", actions.t(enabled ? "reportsOn" : "reportsOff"))}</div>
+      {keyState.state !== "active" && <TeamUnlock keyState={keyState} onUnlocked={unlocked} />}
       {error && <div className="hint" role="alert">{actions.t("reportsError")}</div>}
       <div><button type="button" className="btn small" onClick={refresh}>{actions.t("reportsRefresh")}</button></div>
       {rows.length === 0 && <div className="hint">{actions.t("reportsEmpty")}</div>}

@@ -56,18 +56,98 @@ function findBrowser() {
 function sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
 /* tmp + rename. On Windows the rename fails (EPERM/EBUSY/EACCES) while a reader holds the
-   target open, which used to leave the final state stuck in the tmp file. Retry, then write
-   in place: a reader may see a torn file once, but never a lost state. Throws if all fail. */
+   target open, which used to leave the final state stuck in the tmp file. Retry with a growing
+   gap (about 1.2 s in all: a short read measured 316-393 ms on a real PC, so 250 ms was too
+   little), then write in place as a last resort: a reader may see a torn file once (run.js
+   re-reads the daemon record), but never a lost state. Throws if all fail. */
+const RENAME_GAPS_MS = [20, 30, 50, 75, 100, 150, 200, 250, 300];
 function writeJsonAtomic(file, obj) {
   const text = JSON.stringify(obj);
   const tmp = file + '.' + process.pid + '.tmp';
   fs.writeFileSync(tmp, text, 'utf8');
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i <= RENAME_GAPS_MS.length; i++) {
     try { fs.renameSync(tmp, file); return; }
-    catch (e) { if (i < 9) sleepSync(25); }
+    catch (e) { if (i < RENAME_GAPS_MS.length) sleepSync(RENAME_GAPS_MS[i]); }
   }
   try { fs.writeFileSync(file, text, 'utf8'); }
   finally { try { fs.unlinkSync(tmp); } catch (e) { } }
+}
+
+/* The one JSON parse for files the host may also write (agent-daemon.json): ExtendScript can put a
+   UTF-8 BOM in front, which JSON.parse refuses. Throws like JSON.parse; readJsonFile passes
+   readFileSync's errors (ENOENT, EBUSY) through unchanged. */
+function parseJsonText(text) {
+  const s = String(text);
+  return JSON.parse(s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s);
+}
+function readJsonFile(file) { return parseJsonText(fs.readFileSync(file, 'utf8')); }
+
+/* Does a Chrome hold this profile right now? On Windows Chrome keeps <profile>\lockfile open for
+   writing without write sharing and deletes it when it exits, even when killed (checked with
+   Chrome 158: EBUSY while running, gone after a hard kill). So the profile is free only when that
+   file is missing or opens for writing. A DevToolsActivePort that still answers also counts as in
+   use. Any doubt counts as in use. Resolves { inUse, reason }. */
+function profileInUse(profile) {
+  return new Promise((resolve) => {
+    const busy = reason => resolve({ inUse: true, reason });
+    if (!profile) return busy('no profile path');
+    if (process.platform === 'win32') {
+      let fd = null, code = '';
+      try { fd = fs.openSync(path.join(profile, 'lockfile'), 'r+'); }
+      catch (e) { code = (e && e.code) || 'error'; }
+      if (fd !== null) { try { fs.closeSync(fd); } catch (e) { } }
+      if (code && code !== 'ENOENT') return busy('a Chrome holds the profile lock (' + code + ')');
+    } else {
+      try { fs.lstatSync(path.join(profile, 'SingletonLock')); return busy('the profile has a SingletonLock'); }
+      catch (e) { if (!e || e.code !== 'ENOENT') return busy('the profile lock cannot be checked'); }
+    }
+    let port = 0;
+    try { port = parseInt(String(fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8')).split(/\r?\n/)[0], 10); }
+    catch (e) { if (!e || e.code !== 'ENOENT') return busy('the DevTools port file cannot be read'); }
+    if (!(port > 0)) return resolve({ inUse: false });
+    const sock = net.connect({ host: '127.0.0.1', port });
+    sock.setTimeout(800);
+    sock.on('connect', () => { try { sock.destroy(); } catch (e) { } busy('a Chrome answers on the profile DevTools port'); });
+    sock.on('timeout', () => { try { sock.destroy(); } catch (e) { } busy('the profile DevTools port did not answer in time'); });
+    sock.on('error', (e) => { if (e && e.code === 'ECONNREFUSED') resolve({ inUse: false }); else busy('the profile DevTools port check failed'); });
+  });
+}
+
+/* A Warm Chrome record that stays unreadable (empty, garbage, truncated) used to block every start
+   and every run for good. Move it aside as <record>.bad-<time> (kept as evidence, never deleted),
+   but only when no daemon can own the profile:
+   - nothing wrote the record for quietMs (3 min). A live daemon rewrites it every 60 s and ctl
+     writes it right before a daemon starts Chrome, so a quiet record has no live writer;
+   - no Chrome holds the profile (profileInUse);
+   - the record is still unreadable and unchanged after those checks.
+   Resolves { healed: true, movedTo } or { healed: true, gone: true } (nothing left to move), or
+   { healed: false, message } with what the user can do. */
+const RECORD_QUIET_MS = 3 * 60 * 1000;
+async function setAsideUnreadableRecord(infoPath, profile, opts = {}) {
+  const quietMs = opts.quietMs !== undefined ? opts.quietMs : RECORD_QUIET_MS;
+  const stamp = () => { try { const s = fs.statSync(infoPath); return { mtime: s.mtimeMs, size: s.size }; } catch (e) { return e && e.code === 'ENOENT' ? null : { error: (e && e.code) || 'error' }; } };
+  const readable = () => { try { readJsonFile(infoPath); return true; } catch (e) { return false; } };
+  const before = stamp();
+  if (!before) return { healed: true, gone: true };
+  if (before.error) return { healed: false, message: 'Warm Chrome record cannot be checked (' + before.error + '). Restart Windows, then retry.' };
+  if (readable()) return { healed: false, readable: true, message: 'Warm Chrome record became readable again. Retry.' };
+  const age = Date.now() - before.mtime;
+  if (!(age >= quietMs)) {
+    const wait = Math.max(1, Math.ceil((quietMs - Math.max(0, age)) / 60000));
+    return { healed: false, message: 'Warm Chrome record is unreadable and was written ' + Math.max(0, Math.round(age / 1000)) + ' s ago, so Warm Chrome may be starting. Wait ' + wait + ' min, then retry.' };
+  }
+  const use = await (opts.profileInUse || profileInUse)(profile);
+  if (use.inUse) return { healed: false, message: 'Warm Chrome record is unreadable and ' + use.reason + '. Close any Mockup Studio sign-in window, or restart Windows, then retry.' };
+  const after = stamp();
+  if (!after) return { healed: true, gone: true };
+  if (after.error || after.mtime !== before.mtime || after.size !== before.size || readable()) return { healed: false, message: 'Warm Chrome record changed while it was checked. Retry.' };
+  const movedTo = infoPath + '.bad-' + Date.now();
+  try { fs.renameSync(infoPath, movedTo); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return { healed: true, gone: true };
+    return { healed: false, message: 'Warm Chrome record is unreadable and could not be moved aside (' + ((e && e.code) || 'error') + '). Move ' + infoPath + ' out of that folder, then retry.' };
+  }
+  return { healed: true, movedTo };
 }
 
 function writeStatus(statusPath, payload) {
@@ -223,6 +303,11 @@ module.exports = {
   clearStaleBrowserLock,
   writeStatus,
   writeJsonAtomic,
+  parseJsonText,
+  readJsonFile,
+  profileInUse,
+  setAsideUnreadableRecord,
+  RECORD_QUIET_MS,
   writeJobStatus,
   fail,
   parseArgs,

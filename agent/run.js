@@ -14,7 +14,7 @@ const cp = require('child_process');
 const { isStale } = require('./daemon/fingerprint');
 // Every write here is for this job's status file: never overwrite a Stop's 'cancelled'.
 // oneShot: written by this run.js process, which Stop may end (matched by its command line).
-const { writeJobStatus } = require('./lib');
+const { writeJobStatus, readJsonFile, setAsideUnreadableRecord } = require('./lib');
 const writeStatus = (statusPath, payload) => writeJobStatus(statusPath, Object.assign({ oneShot: true }, payload));
 
 function parseArgs(argv) {
@@ -102,7 +102,7 @@ function daemonProcessAlive(info) {
 }
 function forgetExitedDaemon(infoPath, info) {
   try {
-    const current = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+    const current = readJsonFile(infoPath);
     if (current.pid === info.pid && current.token === info.token && !daemonProcessAlive(current)) fs.unlinkSync(infoPath);
   } catch (e) { }
 }
@@ -124,7 +124,22 @@ function startDaemon(work, profile, workers) {
   // ctl start waits until the new daemon publishes its port, or reports why it could not.
   cp.spawnSync(process.execPath, [CTL, 'start', '--work', work, '--profile', profile, '--workers', String(workers)], { windowsHide: true, timeout: 90000 });
 }
-function readRecord(p) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return null; } }
+function readRecord(p) { try { return readJsonFile(p); } catch (e) { return null; } }
+/* The record is rewritten in place at times (ctl's start reservation, writeJsonAtomic's fallback while
+   a reader holds the file, the host's guard), and a held file blocks reads for a moment on Windows.
+   So an unreadable record is retried briefly before it counts. 'missing' only on ENOENT: a record
+   that stays unreadable is never taken as "no daemon". */
+async function readRecordSettled(p, deps = {}) {
+  const tries = deps.recordTries || 8, gap = deps.recordRetryMs || 250;
+  for (let i = 0; ; i++) {
+    try { return { info: readJsonFile(p) }; }
+    catch (e) {
+      if (e && e.code === 'ENOENT') return { missing: true };
+      if (i >= tries - 1) return { unreadable: true };
+    }
+    await sleep(gap);
+  }
+}
 /* One restarter per profile. A lock is free again when its run.js died, or when it is older
    than a whole restart may take (an empty or partial file, a reused pid). */
 function takeLock(lock, maxAgeMs, retry = true) {
@@ -207,12 +222,17 @@ async function tryDaemon(args, deps = {}) {
   const work = args.work || (args.profile ? path.dirname(args.profile) : '');
   if (!work) return null;
   const infoPath = path.join(work, 'agent-daemon.json');
-  let info;
-  try { info = JSON.parse(fs.readFileSync(infoPath, 'utf8')); }
-  catch (e) {
-    if (e && e.code === 'ENOENT') return null;
-    return { state: 'error', message: 'Warm Chrome record is unreadable; cannot confirm the profile is free.' };
+  const first = await readRecordSettled(infoPath, deps);
+  if (first.missing) return null;
+  if (first.unreadable) {
+    // Persistently unreadable: move it aside only when no daemon or Chrome can own the profile.
+    const healed = await (deps.setAside || setAsideUnreadableRecord)(infoPath, args.profile, deps.setAsideOpts || {});
+    if (healed.healed) return null;
+    // Another caller healed it meanwhile (moved it aside, or a new start wrote it): take the normal path once.
+    if (healed.readable && !deps._reread) return tryDaemon(args, Object.assign({}, deps, { _reread: true }));
+    return { state: 'error', message: healed.message || 'Warm Chrome record is unreadable; cannot confirm the profile is free.' };
   }
+  let info = first.info;
   if (!info || typeof info !== 'object') return { state: 'error', message: 'Warm Chrome record has no usable identity; profile state is unknown.' };
   if (info.profile && args.profile && path.resolve(info.profile) !== path.resolve(args.profile)) return null;
   if (noDaemon) {
@@ -231,8 +251,11 @@ async function tryDaemon(args, deps = {}) {
     while (!info.port && Date.now() < until) {
       try { writeStatus(args.status, { state: 'launching', message: 'Waiting for Warm Chrome to start...', time: Date.now() }); } catch (e) {}
       await sleep(deps.startPollMs || 500);
-      const cur = readRecord(infoPath);
-      if (!cur) return null; // the start failed and released the profile: a one-shot run is safe
+      const read = await readRecordSettled(infoPath, deps);
+      if (read.missing) return null; // the start failed and released the profile: a one-shot run is safe
+      if (read.unreadable) continue; // never proof the profile is free; the deadline below still holds
+      const cur = read.info;
+      if (!cur || typeof cur !== 'object') continue;
       if (cur.pid && !cur.port && !daemonProcessAlive(cur)) { forgetExitedDaemon(infoPath, cur); return null; }
       info = cur;
     }

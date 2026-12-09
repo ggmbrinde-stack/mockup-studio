@@ -214,6 +214,217 @@ async function fingerprintCases() {
   fs.rmSync(record, { force: true });
   console.log('ok (i-l) a starting Warm Chrome is waited for once per start (bounded); a failed start falls back to one-shot');
 
+  // (n) A record caught mid-rewrite (empty, torn) or with a BOM is read again, not reported as unreadable.
+  const startingText = () => JSON.stringify({ time: Date.now(), pid: process.pid, profile, state: 'starting', workers: 1 });
+  const startJob = (extra) => tryDaemon({ work, profile, status: path.join(base, 'job-torn.json') }, Object.assign({ startPollMs: 50, startWaitMs: 400, recordRetryMs: 50 }, extra));
+  fs.writeFileSync(record, '');
+  setTimeout(() => fs.writeFileSync(record, startingText()), 150);
+  const healed = await startJob();
+  assert.match(healed && healed.message || '', /starting/, 'an empty record that is rewritten is waited for: ' + JSON.stringify(healed));
+  fs.writeFileSync(record, '{"time":1,"pid":');
+  setTimeout(() => fs.rmSync(record, { force: true }), 150);
+  assert.equal(await startJob(), null, 'a torn record that then goes away frees the profile');
+  fs.writeFileSync(record, '\uFEFF' + startingText());
+  const bom = await startJob();
+  assert.match(bom && bom.message || '', /starting/, 'a BOM is not unreadable: ' + JSON.stringify(bom));
+  fs.rmSync(record, { force: true });
+  // (o) A record that stays unreadable is still an error, never a one-shot, and it is kept.
+  fs.writeFileSync(record, '{"time":1,"pid":');
+  const stuck = await startJob({ recordTries: 3 });
+  assert.equal(stuck && stuck.state, 'error');
+  assert.match(stuck.message, /unreadable/);
+  assert(fs.existsSync(record), 'an unreadable record is never deleted');
+  fs.rmSync(record, { force: true });
+  // (p) During the start wait a torn read is not "the start failed": no one-shot (null) on a profile it may own.
+  fs.writeFileSync(record, startingText());
+  const midWait = startJob({ startWaitMs: 900, recordTries: 2, recordRetryMs: 30 });
+  setTimeout(() => fs.writeFileSync(record, ''), 150);
+  setTimeout(() => fs.writeFileSync(record, startingText()), 450);
+  const afterTorn = await midWait;
+  assert.equal(afterTorn && afterTorn.state, 'error', 'a torn read mid-wait never returns the one-shot fallback: ' + JSON.stringify(afterTorn));
+  assert.match(afterTorn.message, /starting/);
+  fs.rmSync(record, { force: true });
+  console.log('ok (n-p) an empty, torn or BOM record is re-read; one that stays unreadable is an error and is kept');
+
+  // (q) ctl start writes the child's pid into the record through tmp + rename: the only in-place write to the
+  // record is the exclusive ('wx') reservation that serves as the start lock. A preload logs every in-place
+  // write to agent-daemon.json and swaps server.js for a tiny fake that publishes a port the same way.
+  const writesLog = path.join(base, 'ctl-writes.log');
+  const fakeServer = path.join(base, 'fake-server.cjs');
+  fs.writeFileSync(fakeServer, `
+const http=require('http');const {writeJsonAtomic}=require(${JSON.stringify(path.join(root, 'agent/core/lib.js'))});
+const a=process.argv;const ip=a[a.indexOf('--info')+1],profile=a[a.indexOf('--profile')+1];
+const s=http.createServer((q,r)=>r.end(JSON.stringify({ok:true,workers:1,pid:process.pid,profile}))).listen(0,'127.0.0.1',()=>{
+ setTimeout(()=>writeJsonAtomic(ip,{time:Date.now(),pid:process.pid,port:s.address().port,profile,workers:1,state:'ready',token:'q'}),300);
+});setTimeout(()=>process.exit(0),8000);
+`);
+  const preload = path.join(base, 'ctl-preload.cjs');
+  fs.writeFileSync(preload, `
+const fs=require('fs'),cp=require('child_process');const log=${JSON.stringify(writesLog)},fake=${JSON.stringify(fakeServer)};
+const w=fs.writeFileSync;fs.writeFileSync=function(p,d,o){if(/agent-daemon\\.json$/.test(String(p))){const flag=o&&typeof o==='object'?o.flag:'';fs.appendFileSync(log,(flag||'w')+'\\n');}return w.apply(this,arguments);};
+const sp=cp.spawn;cp.spawn=function(cmd,args,opts){return sp.call(this,cmd,args.map(x=>/server\\.js$/.test(String(x))?fake:x),opts);};
+`);
+  fs.rmSync(record, { force: true });
+  const qStart = cp.spawnSync(process.execPath, ['-r', preload, ctl, 'start', '--work', work, '--profile', profile, '--workers', '1'], { encoding: 'utf8', timeout: 30000 });
+  const qOut = JSON.parse(qStart.stdout.trim().split('\n').pop());
+  assert.equal(qOut.ok, true, 'ctl start with the fake server: ' + qStart.stdout + qStart.stderr);
+  assert.equal(read()?.port, qOut.port, 'the published record is the fake server\'s');
+  assert.deepEqual(fs.readFileSync(writesLog, 'utf8').trim().split('\n'), ['wx'], 'only the exclusive reservation writes the record in place');
+  try { process.kill(qOut.pid); } catch { }
+  await wait(300);
+  fs.rmSync(record, { force: true });
+  console.log('ok (q) ctl start reserves the record exclusively, then writes it only through tmp + rename');
+
+  // (r) S1: run.js, ctl and signin-check share one BOM-tolerant parse. A BOM 'stopping' record whose pids are
+  // dead is cleared by run.js (no longer stuck), and ctl start then starts; ctl clears one on its own too.
+  const fakeStart = () => {
+    const r = cp.spawnSync(process.execPath, ['-r', preload, ctl, 'start', '--work', work, '--profile', profile, '--workers', '1'], { encoding: 'utf8', timeout: 30000 });
+    return { raw: r.stdout + r.stderr, out: JSON.parse(r.stdout.trim().split('\n').pop()) };
+  };
+  const stopFake = async (o) => { try { process.kill(o.pid); } catch { } await wait(300); fs.rmSync(record, { force: true }); };
+  const deadOne = cp.spawnSync(process.execPath, ['-e', '']).pid;
+  const bomStopping = () => fs.writeFileSync(record, '\uFEFF' + JSON.stringify({ state: 'stopping', time: Date.now(), pid: deadOne, browserPid: 0, profile }));
+  bomStopping();
+  assert.equal(await run(), null, 'a BOM stopping record with dead pids is no daemon');
+  assert.equal(fs.existsSync(record), false, 'run.js removes the BOM record of an exited daemon');
+  const afterBom = fakeStart();
+  assert.equal(afterBom.out.ok, true, 'ctl start succeeds after the BOM record is cleared: ' + afterBom.raw);
+  await stopFake(afterBom.out);
+  bomStopping();
+  const ctlBom = fakeStart();
+  assert.equal(ctlBom.out.ok, true, 'ctl reads a BOM record, sees dead pids and starts: ' + ctlBom.raw);
+  await stopFake(ctlBom.out);
+  const { runCheck } = require('../agent/signin-check');
+  fs.writeFileSync(record, '\uFEFF' + JSON.stringify({ pid: process.pid, port: 1, token: 't' }));
+  let asked = null;
+  await runCheck({ profile, work }, { askDaemon: async (info) => { asked = info; return { state: 'signedIn' }; } });
+  assert.equal(asked && asked.token, 't', 'signin-check reads a BOM record');
+  fs.rmSync(record, { force: true });
+  console.log('ok (r) a BOM record is parsed everywhere: a dead BOM stopping record clears and Warm Chrome starts');
+
+  // (s) Self-heal: a record that stays unreadable is moved aside as .bad-<time> (kept, not deleted) only when
+  // nothing wrote it for 3 min and no Chrome holds the profile. Then run.js and ctl start carry on normally.
+  const { profileInUse } = require('../agent/core/lib');
+  const badText = '\0\0\0{"time":';
+  const oldBad = () => { fs.writeFileSync(record, badText); const old = (Date.now() - 10 * 60 * 1000) / 1000; fs.utimesSync(record, old, old); };
+  const badCopies = () => fs.readdirSync(work).filter(f => f.startsWith('agent-daemon.json.bad-'));
+  const clearBad = () => { for (const f of badCopies()) fs.rmSync(path.join(work, f), { force: true }); };
+  assert.deepEqual(await profileInUse(profile), { inUse: false }, 'an unused profile is free');
+  oldBad();
+  assert.equal(await startJob({ recordTries: 2, recordRetryMs: 20 }), null, 'run.js carries on (one-shot) after moving a provably dead record aside');
+  assert.equal(fs.existsSync(record), false);
+  assert.equal(badCopies().length, 1, 'the bad record is kept as evidence');
+  assert.equal(fs.readFileSync(path.join(work, badCopies()[0]), 'utf8'), badText);
+  clearBad();
+  oldBad();
+  const healedStart = fakeStart();
+  assert.equal(healedStart.out.ok, true, 'ctl start moves a provably dead record aside and starts: ' + healedStart.raw);
+  assert.equal(badCopies().length, 1);
+  await stopFake(healedStart.out);
+  clearBad();
+  // Not provably free (1): written moments ago, so a daemon may be starting. Kept, and the message says to wait.
+  fs.writeFileSync(record, badText);
+  const recent = await startJob({ recordTries: 2, recordRetryMs: 20 });
+  assert.equal(recent && recent.state, 'error');
+  assert.match(recent.message, /unreadable.*may be starting.*Wait \d+ min/);
+  const recentCtl = fakeStart();
+  assert.equal(recentCtl.out.state, 'profile-unknown', recentCtl.raw);
+  assert.match(recentCtl.out.message || '', /Wait \d+ min/);
+  assert(fs.existsSync(record) && badCopies().length === 0, 'a recent unreadable record is kept in place');
+  // Not provably free (2): a Chrome holds the profile. A helper opens <profile>\lockfile the way Chrome does
+  // (write access, read sharing only) on Windows; elsewhere a SingletonLock link stands in.
+  oldBad();
+  let release = async () => { };
+  if (process.platform === 'win32') {
+    const lockPath = path.join(profile, 'lockfile').replace(/'/g, "''");
+    const holder = cp.spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `$f=[System.IO.File]::Open('${lockPath}','OpenOrCreate','Write','Read'); [Console]::Out.WriteLine('held'); [void][Console]::In.ReadLine(); $f.Close()`],
+      { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
+    await new Promise((res, rej) => { holder.stdout.on('data', d => { if (/held/.test(String(d))) res(); }); holder.on('exit', () => rej(new Error('lock holder exited early'))); });
+    release = async () => { holder.stdin.end('\n'); await exited(holder); };
+  } else {
+    fs.symlinkSync('host-1', path.join(profile, 'SingletonLock'));
+    release = async () => fs.rmSync(path.join(profile, 'SingletonLock'), { force: true });
+  }
+  try {
+    assert.equal((await profileInUse(profile)).inUse, true, 'a held profile lock is in use');
+    const inUse = await startJob({ recordTries: 2, recordRetryMs: 20 });
+    assert.equal(inUse && inUse.state, 'error', 'never a one-shot while a Chrome holds the profile');
+    assert.match(inUse.message, /unreadable.*holds the profile lock.*restart Windows/);
+    const inUseCtl = fakeStart();
+    assert.equal(inUseCtl.out.state, 'profile-unknown', inUseCtl.raw);
+    assert.match(inUseCtl.out.message || '', /holds the profile lock/);
+    assert.equal(fs.readFileSync(record, 'utf8'), badText, 'the record stays untouched while the profile may be in use');
+    assert.equal(badCopies().length, 0);
+  } finally { await release(); }
+  // A lockfile left behind but no longer held is no proof of use.
+  assert.deepEqual(await profileInUse(profile), { inUse: false }, 'a stale, unheld lockfile is free');
+  fs.rmSync(path.join(profile, 'lockfile'), { force: true });
+  // A DevToolsActivePort that still answers is in use; a dead one is not.
+  const devServer = require('node:http').createServer();
+  await new Promise(r => devServer.listen(0, '127.0.0.1', r));
+  const devFile = path.join(profile, 'DevToolsActivePort');
+  fs.writeFileSync(devFile, devServer.address().port + '\n/devtools/browser/x');
+  assert.equal((await profileInUse(profile)).inUse, true, 'an answering DevTools port is in use');
+  await new Promise(r => devServer.close(r));
+  assert.deepEqual(await profileInUse(profile), { inUse: false }, 'a dead DevTools port is free');
+  fs.rmSync(devFile, { force: true });
+  fs.rmSync(record, { force: true });
+  console.log('ok (s) an unreadable record is moved aside (kept as .bad-*) only when quiet for 3 min and no Chrome holds the profile');
+
+  // (t) N4: the first pid write fails outright (every rename and the in-place write throw). ctl must not die with
+  // its own dead pid in the reservation: it retries and the record ends up owned by the started server.
+  const failPreload = path.join(base, 'ctl-fail-preload.cjs');
+  fs.writeFileSync(failPreload, `
+const fs=require('fs'),cp=require('child_process');const fake=${JSON.stringify(fakeServer)};let renames=0,writes=0;
+const isRec=p=>/agent-daemon\\.json$/.test(String(p));
+const rn=fs.renameSync;fs.renameSync=function(a,b){if(isRec(b)&&renames++<10){const e=new Error('held');e.code='EBUSY';throw e;}return rn.apply(this,arguments);};
+const w=fs.writeFileSync;fs.writeFileSync=function(p,d,o){const wx=o&&typeof o==='object'&&o.flag==='wx';if(isRec(p)&&!wx&&writes++<1){const e=new Error('held');e.code='EBUSY';throw e;}return w.apply(this,arguments);};
+const sp=cp.spawn;cp.spawn=function(cmd,args,opts){return sp.call(this,cmd,args.map(x=>/server\\.js$/.test(String(x))?fake:x),opts);};
+`);
+  fs.rmSync(record, { force: true });
+  const tStart = cp.spawnSync(process.execPath, ['-r', failPreload, ctl, 'start', '--work', work, '--profile', profile, '--workers', '1'], { encoding: 'utf8', timeout: 30000 });
+  const tLine = tStart.stdout.trim().split('\n').pop();
+  assert.equal(tStart.status, 0, 'ctl survives a failed pid write: ' + tStart.stdout + tStart.stderr);
+  const tOut = JSON.parse(tLine);
+  assert.equal(tOut.ok, true, tLine);
+  assert.equal(read()?.pid, tOut.pid, 'the record names the started server, not ctl');
+  await stopFake(tOut);
+  console.log('ok (t) a failed pid write never leaves ctl\'s dead pid as the start reservation');
+
+  // (u) R1: B finds the record unreadable, but A heals it first (moved aside, then a new record written)
+  // before B's set-aside runs. B sees "readable again" and takes the normal path once, without failing.
+  const { setAsideUnreadableRecord } = require('../agent/core/lib');
+  const deadA = cp.spawnSync(process.execPath, ['-e', '']).pid;
+  const healedByA = () => JSON.stringify({ state: 'stopping', time: Date.now(), pid: deadA, browserPid: 0, profile });
+  fs.writeFileSync(record, badText);
+  let bSaw = null;
+  const bRun = await startJob({ recordTries: 2, recordRetryMs: 20, setAside: async (p, prof, o) => {
+    fs.writeFileSync(record, healedByA()); // A's heal lands between B's read and B's set-aside
+    bSaw = await setAsideUnreadableRecord(p, prof, o);
+    return bSaw;
+  } });
+  assert.equal(bSaw && bSaw.readable, true, 'B\'s set-aside found the record readable: ' + JSON.stringify(bSaw));
+  assert.equal(bRun, null, 'B goes on normally (the exited daemon\'s record is no daemon): ' + JSON.stringify(bRun));
+  assert.equal(fs.existsSync(record), false, 'and clears it as usual');
+  assert.equal(badCopies().length, 0, 'B moves nothing aside');
+  // The same race for ctl start: its first read is unreadable; A's record appears before its set-aside.
+  const raceRecord = path.join(base, 'healed-by-a.json');
+  fs.writeFileSync(raceRecord, healedByA());
+  const racePreload = path.join(base, 'ctl-race-preload.cjs');
+  fs.writeFileSync(racePreload, `
+const fs=require('fs'),cp=require('child_process');const fake=${JSON.stringify(fakeServer)},healed=${JSON.stringify(raceRecord)};let first=true;
+const st=fs.statSync;fs.statSync=function(p){if(first&&/agent-daemon\\.json$/.test(String(p))){first=false;fs.copyFileSync(healed,p);}return st.apply(this,arguments);};
+const sp=cp.spawn;cp.spawn=function(cmd,args,opts){return sp.call(this,cmd,args.map(x=>/server\\.js$/.test(String(x))?fake:x),opts);};
+`);
+  fs.writeFileSync(record, badText);
+  const uStart = cp.spawnSync(process.execPath, ['-r', racePreload, ctl, 'start', '--work', work, '--profile', profile, '--workers', '1'], { encoding: 'utf8', timeout: 30000 });
+  const uOut = JSON.parse(uStart.stdout.trim().split('\n').pop());
+  assert.equal(uOut.ok, true, 'ctl start goes on after another caller healed the record: ' + uStart.stdout + uStart.stderr);
+  assert.equal(badCopies().length, 0);
+  await stopFake(uOut);
+  console.log('ok (u) a caller that finds the record healed by another one goes on normally (run.js and ctl start)');
+
   // (m) A hard-crashed daemon (record with a port, nothing answering) is what the keeper restarts through
   // ctl start: a dead pid is replaced; a pid that is still alive is never touched and the record stays.
   const freePort = await new Promise((r) => { const sv = require('node:http').createServer().listen(0, '127.0.0.1', () => { const pt = sv.address().port; sv.close(() => r(pt)); }); });

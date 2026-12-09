@@ -136,6 +136,7 @@ function answer(script: string): string {
   }
   if (s.indexOf("VB.placeSVG(") >= 0) return '{"ok":true,"embedded":true}';
   if (s.indexOf("VB.loadPanelSettings()") >= 0) return "";
+  if (reportKey === "broken" && (s.indexOf("VB.reportList") >= 0 || s.indexOf("VB.reportKeyState") >= 0)) return "EvalScript error."; // reports.jsx did not load
   if (s.indexOf("VB.reportList()") >= 0) {
     return JSON.stringify({ ok: true, enabled: reportsOn, reports: [{ reportId: "0123456789abcdef01234567", utc: "2026-12-08T10:00:00.000Z",
       feature: "vectorize", stage: "agent", code: "failed", delivery: reportKey === "active" && reportsOn ? "pending" : "local",
@@ -202,7 +203,10 @@ function makeCSInterface(): any {
 }
 
 /* The batch poller runs every 350 ms; a slightly slower reply keeps the mock readable. */
+/* ?saveBusyMs=N: the batch's save-busy probe (exactly "VB.ping()") answers N ms late, like Illustrator saving. */
+const SAVE_BUSY_MS = (() => { try { return parseInt(new URLSearchParams(location.search).get("saveBusyMs") || "0", 10) || 0; } catch { return 0; } })();
 function s_delay(script: string): number {
+  if (SAVE_BUSY_MS > 0 && script === "VB.ping()") return SAVE_BUSY_MS;
   return /prepareBatch|exportBatchItem|selfTest/.test(String(script)) ? 90 : 20;
 }
 

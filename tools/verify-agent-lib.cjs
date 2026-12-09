@@ -103,6 +103,24 @@ function profileWithPort(port) {
       assert.deepStrictEqual(leftovers(dir), []);
     });
 
+    // A read-only holder blocks both the rename and the in-place write, so only the retry budget saves
+    // the state. 400 ms held (plus PowerShell's own close time) is longer than the old 250 ms budget.
+    await check('a final status lands while a read-only reader holds the file for 400 ms (retry budget)', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-status3-'));
+      const file = path.join(dir, 'agent-daemon.json');
+      writeJsonAtomic(file, { state: 'starting' });
+      const reader = holdOpen(file, 'Read', 400);
+      await reader.opened;
+      assert.strictEqual(renameBlocked(file), true, 'the held reader should block a plain rename');
+      const t0 = Date.now();
+      writeJsonAtomic(file, { state: 'ready', port: 1 });
+      const took = Date.now() - t0;
+      await reader.exited;
+      assert.strictEqual(readJson(file).state, 'ready');
+      assert(took < 1500, 'the retries stay bounded (' + took + ' ms)');
+      assert.deepStrictEqual(leftovers(dir), []);
+    });
+
     await check('a final status lands while a reader holds the file longer (direct-write fallback)', async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vb-status2-'));
       const file = path.join(dir, 'agent-daemon.json');

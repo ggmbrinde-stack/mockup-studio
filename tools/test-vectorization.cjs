@@ -91,14 +91,17 @@ function panel(h, options = {}) {
   };
   const actions = {
     live, t: (key) => key, fmtElapsed: (n) => String(n), runElapsedMs: () => 0,
-    log(m) { logs.push(m); }, setStatus(s) { live.status = s; }, setDetail(s) { live.detail = s; },
+    log(m) { logs.push(m); }, setStatus(s) { live.status = s; }, setStatusKey(k) { live.status = k; }, setDetail(s) { live.detail = s; }, showError(m) { live.error = m; },
     setState(patch) { Object.assign(live, patch); }, updateButtons() {},
     addHistory(type, name, success, detail) { history.push({ type, name, success, detail }); },
     events: { emit(name, data) { events.push({ name, data }); } },
   };
   let resultMode = 'ok';
   const hostCalls = [];
+  const pings = []; // hostCalls.length at each save-busy probe; probes stay out of hostCalls
   const evalJsx = (script, cb = () => {}) => {
+    // The save-busy probe before a batch: answered at once unless a test holds it (options.ping).
+    if (script === 'VB.ping()') { pings.push(hostCalls.length); return options.ping ? options.ping(cb) : later(() => cb('ok')); }
     hostCalls.push(script);
     const args = (name) => JSON.parse('[' + script.slice(name.length + 1, -1) + ']');
     if (script.startsWith('VB.prepareBatch(')) return later(() => cb(h.VB.prepareBatch(...args('VB.prepareBatch'))));
@@ -148,7 +151,8 @@ function panel(h, options = {}) {
   const workersLib = stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/batch-workers.ts'), 'utf8'))
     .replace(/^export /gm, '').replace(/STAGGER_MS = \d+/, 'STAGGER_MS = ' + (options.staggerMs || 0))
     .replace(/RAMP_MAX = \d+/, (m) => options.rampMax ? 'RAMP_MAX = ' + options.rampMax : m);
-  const compiled = workersLib + '\n' + noteLib() + '\n' + stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-batch.ts'), 'utf8'))
+  const hostReadyLib = stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/lib/host-ready.ts'), 'utf8')).replace(/^export /gm, '');
+  const compiled = workersLib + '\n' + noteLib() + '\n' + hostReadyLib + '\n' + stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-batch.ts'), 'utf8'))
     .replace(/^import .*;\s*$/gm, '').replace('export function useBatch()', 'function useBatch()')
     + '\nmodule.exports = { useBatch };';
   const module = { exports: {} };
@@ -161,7 +165,7 @@ function panel(h, options = {}) {
     recordBugReport: (stage, code) => reports.push({ stage, code }),
   });
   const hook = module.exports.useBatch();
-  return { hook, actions, evalJsx, live, history, events, placements, launches, pendingLaunch, pendingPlace, pendingExport, reports, logs, hostCalls, setMode: (m) => { resultMode = m; }, daemonStarts: () => daemonStarts };
+  return { hook, actions, evalJsx, live, history, events, placements, launches, pendingLaunch, pendingPlace, pendingExport, reports, logs, hostCalls, pings, setMode: (m) => { resultMode = m; }, daemonStarts: () => daemonStarts };
 }
 
 // lib/export-note.ts as plain JS (the hooks import it).
@@ -219,6 +223,95 @@ for (const warm of [false, true]) {
 }
 
 {
+  // Save-busy check: a batch starts only once VB.ping() answers "ok" (Illustrator answers nothing while
+  // it saves). The clock moves by each timer's delay; one probe is in flight at a time.
+  let clock = 1e12;
+  class FakeDate extends Date { static now() { return clock; } }
+  const mk = (ping) => panel(host([item(10, 20, 10, 10)]), { Date: FakeDate, ping });
+  const pings = (p) => p.pings.length;
+  const exported = (p) => p.hostCalls.some((c) => c.startsWith('VB.prepareBatch('));
+  onTimer = (ms) => { clock += ms; };
+  try {
+    // (1) Free: the ping answers at once and the batch starts with no waiting status.
+    const free = mk();
+    run(free);
+    assert.deepEqual(free.pings, [0], 'one ping, before any other host call');
+    assert(free.hostCalls[0].startsWith('VB.prepareBatch('), 'the export follows the ping: ' + free.hostCalls.slice(0, 3).join(' | '));
+    assert.equal(summary(free).success, true);
+    assert(!free.logs.some((m) => /did not answer/.test(m)), 'no busy line when Illustrator answers');
+
+    // (2) Busy, then free: the status says it waits, nothing is exported, the one probe is not re-sent;
+    // when Illustrator answers, the batch starts by itself.
+    const held = [];
+    const slow = mk((cb) => { held.push(cb); });
+    const t0 = clock;
+    slow.hook.vectorize();
+    stepUntil(() => slow.live.status === 'statusHostBusy');
+    assert(clock - t0 >= 1000 && clock - t0 <= 1500, 'busy shown after about 1 s: ' + (clock - t0));
+    stepUntil(() => clock - t0 >= 30000);
+    assert.equal(exported(slow), false, 'no export while Illustrator is busy');
+    assert.equal(pings(slow), 1, 'an unanswered probe is waited for, never piled up');
+    assert.equal(slow.live.busy, true, 'the run stays busy (Stop is available) while waiting');
+    held.shift()('ok');
+    flush();
+    assert.equal(exported(slow), true);
+    assert.equal(summary(slow).success, true, 'the batch ran after the wait');
+    assert(slow.logs.some((m) => /answered after 3\d s; the batch starts/.test(m)), slow.logs.join('\n'));
+
+    // (3) Busy past the limit (2 min): a clear message, no batch, no export; a late answer changes nothing.
+    const stuckHeld = [];
+    const stuck = mk((cb) => { stuckHeld.push(cb); });
+    const s0 = clock;
+    run(stuck);
+    assert.equal(stuck.live.status, 'statusHostStillBusy');
+    assert(clock - s0 >= 120000 && clock - s0 <= 121000, 'gives up after 2 min: ' + (clock - s0));
+    assert.equal(stuck.live.busy, false, 'the panel is free again');
+    assert.equal(exported(stuck), false, 'no export after giving up');
+    assert.equal(pings(stuck), 1);
+    stuckHeld.shift()('ok');
+    flush();
+    assert.equal(exported(stuck), false, 'a late answer never starts the batch');
+    assert.equal(stuck.history.length, 0, 'no history entry: nothing ran');
+
+    // (4) Stop during the wait: cancelled, no export. (a) Illustrator answers right after the Stop;
+    // (b) it never answers: the wait ends quietly and the status stays "Cancelled" (no 2-min message later).
+    for (const answerNow of [true, false]) {
+      const stopHeld = [];
+      const stopped = mk((cb) => { stopHeld.push(cb); });
+      stopped.hook.vectorize();
+      stepUntil(() => stopped.live.status === 'statusHostBusy');
+      realCancel(stopped)();
+      if (answerNow) stopHeld.shift()('ok');
+      flush();
+      assert.equal(stopped.live.status, 'statusCancelled', 'answerNow=' + answerNow);
+      assert.equal(stopped.live.busy, false);
+      assert.equal(exported(stopped), false, 'Stop during the wait never exports (answerNow=' + answerNow + ')');
+      if (!answerNow) { stopHeld.shift()('ok'); flush(); assert.equal(exported(stopped), false, 'a late answer after Stop is ignored'); }
+    }
+
+    // (5) An answer that is not "ok" (an EvalScript error while busy) is asked again, one at a time.
+    let n = 0;
+    const flaky = mk((cb) => { n++; later(() => cb(n === 1 ? 'EvalScript error.' : 'ok')); });
+    run(flaky);
+    assert.equal(pings(flaky), 2);
+    assert.equal(summary(flaky).success, true);
+
+    // (6) R4: only error answers (VB.ping missing after a partial host load) are a host error, not "saving?":
+    // after 3 in a row the wait ends with the host error, no export, and the panel is free again.
+    const broken = mk((cb) => { later(() => cb('EvalScript error.')); });
+    const b0 = clock;
+    run(broken);
+    assert.equal(pings(broken), 3, 'three error answers, then stop');
+    assert.equal(broken.live.status, 'statusHostError');
+    assert.equal(broken.live.error, 'errorHost');
+    assert.equal(broken.live.busy, false);
+    assert.equal(exported(broken), false);
+    assert(clock - b0 < 5000, 'ends in seconds, not after the 2-min limit: ' + (clock - b0));
+  } finally { onTimer = null; }
+  console.log('ok save-busy check: free starts at once; busy waits then starts; 2 min limit stops cleanly; Stop ends the wait');
+}
+
+{
   // A Warm Chrome on old code whose restart never completes: the items fail once with a clear
   // message, nothing re-arms (flush() throws on an endless timer loop), no per-item run.js.
   let clock = Date.now();
@@ -268,6 +361,8 @@ for (const warm of [false, true]) {
   const h = host([item(1, 20, 10, 10), item(50, 80, 15, 15)]);
   const p = panel(h, { workers: 1 });
   p.hook.vectorize();
+  // The save-busy ping answers first; Stop comes once the export call is on its way.
+  stepUntil(() => p.hostCalls.some((c) => c.startsWith('VB.prepareBatch(')));
   p.live.runToken++; // what Stop does
   flush();
   assert.deepEqual([h.app.documents.length, h.app.activeDocument], [1, h.doc], 'the temp document is closed');

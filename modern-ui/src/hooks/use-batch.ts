@@ -4,6 +4,7 @@ import { useHost } from "../hooks/use-host";
 import { recordBugReport } from "../lib/bug-report";
 import { exportNote } from "../lib/export-note";
 import { workerCap, rampWorkers, isSiteBusy, isSiteStalled, staggerWait, SLOW_ITEM_MS, SLOW_ITEMS_BACKOFF } from "../lib/batch-workers";
+import { waitForHostReady } from "../lib/host-ready";
 
 const JOB_TIMEOUT_MS = 300000; // the agent's own run timeout (daemon /run and host --timeout)
 // A status file that has not changed for a whole job timeout means a lost or frozen run.
@@ -743,6 +744,36 @@ export function useBatch() {
     actions.setDetail("");
     const size = parseInt(String(live.current.settings.pngLongSide), 10);
     const sizeFinite = isFinite(size) ? size : 1700;
+    // Never export into a save in progress (Ctrl+S): Illustrator froze or crashed. Wait until it answers.
+    waitForHostReady({
+      probe: (answer) => evalJsx("VB.ping()", answer),
+      alive: () => token === live.current.runToken,
+      onBusy: () => {
+        actions.log("Illustrator did not answer within 1 s (saving?); the batch waits for it.");
+        actions.setStatusKey("statusHostBusy");
+      },
+      onReady: (waited, ms) => {
+        if (waited) { actions.log("Illustrator answered after " + Math.round(ms / 1000) + " s; the batch starts."); actions.setStatus(actions.t("statusExporting")); }
+        startExport();
+      },
+      onGiveUp: (ms) => {
+        actions.log("Illustrator stayed busy for " + Math.round(ms / 1000) + " s; the batch did not start.");
+        actions.setState({ busy: false });
+        actions.updateButtons();
+        actions.setStatusKey("statusHostStillBusy");
+        actions.setDetail("");
+      },
+      // Error answers, not silence: the host scripts are broken (VB.ping missing), not saving.
+      onHostError: (answer) => {
+        actions.log("Illustrator answered the batch check with errors (" + String(answer).slice(0, 80) + "); the batch did not start.");
+        actions.setState({ busy: false });
+        actions.updateButtons();
+        actions.setStatusKey("statusHostError");
+        actions.setDetail("");
+        actions.showError(actions.t("errorHost"));
+      },
+    });
+    function startExport() {
     const exportT0 = Date.now();
     // Tags every item and exports only the first PNG; exportNext does the rest during the uploads.
     evalJsx(`VB.prepareBatch(${sizeFinite}, 1)`, (result: string) => {
@@ -806,6 +837,7 @@ export function useBatch() {
         beginParallelBatch();
       }
     });
+    } // startExport
   }, [live, actions, evalJsx, parseResult, friendlyError, updateBatchStatus, ensureAgentPaths, waitForWarmDaemon, hostOk, closeTempDoc]);
 
   function startBatchJob(j: any, token: number, batchOverride?: any) {
