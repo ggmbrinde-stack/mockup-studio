@@ -16,7 +16,7 @@ contracts in `AGENTS.md`.
 1. **Quick wins: done 2026-12-07** (ideas 1-4; idea 2 already existed). User test: 9/9 placed; our own
    time per item ~8.5 s → 5.3 s (1 item) and 3.4 s (in a batch). Stall limit set to **90 s**: healthy
    jobs took up to 45 s on the site.
-2. **Next:** ideas 5-6.
+2. **Done in 3.0.9:** idea 5 (export overlap) and 2 workers. **Next:** idea 6.
 3. **After the stall is solved** (identity fix and an approved test upload): idea 7.
 
 | # | Idea | Where | Saves (estimate) | Effort | Risk |

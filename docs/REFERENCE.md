@@ -19,6 +19,8 @@ node tools/test-commit-publish.cjs     # commit-build publisher logic (offline)
 node tools/test-magnific.cjs           # Magnific worker/client/host with fakes (no API call)
 node tools/test-bug-reports.cjs        # local reports, redaction, mocked delivery
 node tools/test-sign-in-launcher.cjs   # sign-in handover and hidden launcher
+node tools/test-installer-menu.cjs     # CMD menu incl. Error reports (disposable profile)
+node tools/test-maintenance.cjs        # repair/restore, keeps *.local.json (disposable profile)
 node --check agent/<file>.js           # syntax check for touched agent JS
 ```
 
@@ -27,6 +29,13 @@ Bash's GNU `tar` fails on `C:` paths). Installer tests: `test-installer-menu.cjs
 `test-maintenance.cjs` use disposable profiles without real registry writes and can run freely;
 `test-installer.cjs` runs the real `install.ps1`, which writes `PlayerDebugMode` to the real
 `HKCU\Software\Adobe\CSXS.*`, so ask first.
+
+## Error reports key (Notion)
+
+`agent/bug-reports.js` options: `--status` (prints active/locked/...), `--unlock` (team password; on a
+console or via stdin), `--forget` (remove the unlocked key on this PC), `--setup [--export <dir>]` (admin:
+new key, new password, writes `agent/notion-report.enc.json`; asks before replacing). Normally run from the
+CMD menu **Error reports**. Never read, print or commit `agent/*.local.json`; see `docs/BUG_REPORT_PLAN.md`.
 
 ## Sync to the installed panel
 

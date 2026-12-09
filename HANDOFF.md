@@ -1,36 +1,42 @@
 # Mockup Studio: Handoff
 
-Checkpoint **2026-12-08** (Command Center). Older checkpoints live in Git history and
-`docs/archive/HANDOFF_2026-12-02.md`. Goal and plan: `docs/ROADMAP.md`; speed work: `docs/PERFORMANCE_PLAN.md`.
+Checkpoint **2026-12-09** (Command Center), after the 3.0.9 release. Older checkpoints live in Git history and
+`docs/archive/`. Milestone record: `docs/archive/MILESTONE_3.0.9.md`. Goal and plan: `docs/ROADMAP.md`;
+speed work: `docs/PERFORMANCE_PLAN.md`, `docs/VECTORIZE_SPEED_IDEAS.md`.
 
-## Current state (checked 2026-12-08)
+## Current state (checked 2026-12-09)
 
-- Branch `experimental`, HEAD `c662cf4`; 3 commits not pushed (`47bb81d` quick wins, `bbb6b24` dynamic
-  workers, `c662cf4` always-warm Chrome). `main` = tag `3.0.8`. Version 3.0.8. Bundle `dist/assets/index-BMvJBAkv.js`.
-- Uncommitted (~50 entries): Briefs C-H, the CI retarget develop→experimental, the Boss-on-demand rule edits,
-  `Install-Mockup-Studio.cmd` rebuilt 2026-12-08 (SHA-256 `364d0b70…`), new `agent/notion-report.enc.json`.
-  `tmp/` is an unreviewed side CMD: never commit or ship it.
-- **Installed CEP copy matches the tree** (Installer 2026-12-08: 51 runtime files, 0 mismatches; plus
-  `bug-reports.js` re-synced by the Command Center, `cmp` 0). Old bundles still installed; user may delete.
-- **Credential:** `agent/notion-report.local.json` (plain Notion key) exists in the repo and the installed copy,
-  gitignored. Never read, print or commit it. The repo copy can go once the user agrees.
+- **3.0.9 is released.** `main` = `experimental` = tag `3.0.9` (`68da0b3`, annotated). GitHub release 3.0.9
+  is latest (not draft or pre-release): `mockup-studio-3.0.9.zip` `sha256:12eaa5c7…` (the only .zip) and
+  `Install-Mockup-Studio.cmd` `sha256:58f285c6…`. The real 3.0.8 updater run against GitHub reports 3.0.9.
+- `experimental` also carries the 3.0.9 docs commit (milestone record, REFERENCE/ROADMAP fixes, this file).
+- Bundle `dist/assets/index-jQqrypeh.js`. Installed CEP copy = 3.0.9 (Installer: 57/57 files, 0 mismatches).
+  8 old bundles are still in the installed folder; delete only with the user's yes.
+- `tmp/` is an unreviewed side CMD: never commit or ship it.
+- **Credential:** `agent/notion-report.local.json` (plain Notion key) exists in the repo folder and the
+  installed copy, gitignored. Never read, print or commit it. The repo copy can go once the user agrees.
+  The team password was rotated on 2026-12-08 after a first one was pasted in chat; it is never written down here.
+- Sessions renewed 2026-12-09 from `coordination/handoffs/{complex-coding,installer,release,coding}.md`.
 
-## Work in the tree
+## Open work (not built or not tested)
 
-| Change | Status |
+| Item | Status |
 |---|---|
-| C: export overlaps upload (`VB.prepareBatch`, `exportBatchItem`) | Reviewed, user-tested 9/9 |
-| D: stop the batch on a stall (`statusBatchStalled`), max workers 2 | Reviewed, user-tested |
-| E: colleague "No download started" fix (export form, re-click, redirect, evidence) | Reviewed; no real Custom-preset test |
-| F: automatic bug reports to Notion (`agent/bug-reports.js`, `docs/BUG_REPORT_PLAN.md`) | Reviewed; no real send yet |
-| G/H: encrypted team key + CMD menu "Error reports" (status, unlock, setup, forget) | Reviewed (no blocker, 2 should-fixes done); user ran setup |
-| Installer: `*.local.json` kept by update/repair/restore, excluded from CMD/ZIP/backups; CI on `experimental` | Reviewed, tests 0 |
+| Speed idea 6: reuse the SVG for repeated artwork (no upload) | Planned next speed step; not started |
+| Bug reports panel "doesn't work" (user, 2026-12-07) | Set aside by the user; no break found yet |
+| Colleague "No download started" fix | Shipped; no real Custom-preset test |
+| Notion reports | Shipped; no real send yet (needs the user's yes: adds a row) |
+| Colleague update 3.0.8 → 3.0.9 | Shipped; first real colleague update is the test |
+| Left for now by the user | "9 selected · 3 at once" label, "Starting the background vectorizer…" text, watchdog (back-off only) |
 
 Briefs and reviews: notes folder `%APPDATA%\Claude\side-session-notes\local_1215c3e4-aa59-4e05-850b-fc3ec88a6227\`.
 
-## Verified (2026-12-08 unless dated)
+## Verified (2026-12-08/09 unless dated)
 
 - `test-bug-reports`, `verify-host`, `verify-all` 0 (Command Center and Complex Coding).
+- 2026-12-09 (Command Center): `gh api …/releases/latest` = 3.0.9, assets and digests as above; the 3.0.8 updater
+  (`git archive 3.0.8`, `node agent/update.js --action check`) exit 0, state `available`, 3.0.8 → 3.0.9.
+  Reviewer: updater fix no blocker (`review-3.0.9-updater.md`). `main`, tag and release checked with `git ls-remote`.
 - `test-installer-menu` against the committed rebuilt CMD, `test-maintenance`, `test-updater` 0 (Installer);
   `test-commit-publish` 0 in PowerShell (fails in Git Bash: GNU tar path issue). CMD payload: 64 files,
   0 hash mismatches, 0 `*.local.json`, `.enc.json` included.
@@ -41,9 +47,9 @@ Briefs and reviews: notes folder `%APPDATA%\Claude\side-session-notes\local_1215
 
 ## Not verified
 
-- Unlock with the team password on a real console (user may test: Forget, then Unlock).
+- Unlock with the team password on a second PC.
 - One real report to Notion (needs the user's yes; adds a row).
-- The rebuilt CMD as a real install; an update from 3.0.8 (Installer's disposable test, at release).
+- The 3.0.9 CMD as a real install on a colleague PC (the disposable 3.0.8 → 3.0.9 test passed).
 - A real Custom-preset export (colleague bug); REA capture of the export page (one upload, user OK).
 - The 12-05 stall cause; Reviewer M1 (ExtendScript read share mode).
 
@@ -58,16 +64,18 @@ Briefs and reviews: notes folder `%APPDATA%\Claude\side-session-notes\local_1215
 
 ## Open decisions (user)
 
-1. Commit and push `experimental`; then release 3.0.9 to `main` (version bump means a CMD rebuild).
+1. Next work: speed idea 6, the Bug reports panel issue, or the real tests (Custom preset, one Notion send).
 2. Keep or remove the panel's team-password field (kept for now).
-3. Later Reviewer nits: double download on re-click, evidence clean-up, Stop during the 120 s wait,
+3. Deletes waiting for a yes: the repo's plain `.local.json`, 8 old installed bundles, installer temp folders
+   (`ms-upd309-*`, `ms-menu-*`, `ms-maint-*`), `%TEMP%\ms308check`.
+4. Later Reviewer nits: double download on re-click, evidence clean-up, Stop during the 120 s wait,
    closed-document names, consent for old opt-ins, no HTTPS_PROXY; 2 rare Stop cases (`stop-fix-review.md`).
 
 ## Next action
 
-1. With the user's yes: commit `experimental` in logical commits and push (Command Center).
-2. Release 3.0.9 (Release session, each step with the user's yes; Installer rebuilds the CMD after the bump).
-3. With the user's yes: one real Notion test report; delete the repo's plain `.local.json`.
+1. The user picks the next work; the Command Center briefs one specialist.
+2. With the user's yes: one real Notion test report, then the deletes above.
+3. Tell colleagues to update to 3.0.9 and unlock once with the team password (given privately).
 
 ## First message for a fresh session of each role
 
