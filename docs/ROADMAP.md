@@ -1,6 +1,6 @@
 # Mockup Studio: Roadmap (draft)
 
-Draft written 2026-12-04, after release 3.0.8; updated 2026-12-09 after 3.0.9 (record: `docs/archive/MILESTONE_3.0.9.md`). `HANDOFF.md` holds the current state; this file holds
+Draft written 2026-12-04, after release 3.0.8; updated 2026-12-09 after 3.0.10 (records: `docs/archive/MILESTONE_3.0.9.md`, `MILESTONE_3.0.10.md`). `HANDOFF.md` holds the current state; this file holds
 direction.
 
 ## Goal (set by the user 2026-12-05)
@@ -70,7 +70,7 @@ proposed Performance tool. Focus now: the export block, measured first.
 - **Release rhythm:** a stable release every 2-4 weeks or after each tested batch; each with a What's new
   card (none since 3.0.2; re-point the whats-new suite to `modern-ui/src/locales`) and the Drime CMD.
 - **Colleague bug reports:** automatic redacted reports go to the Notion bug list since 3.0.9 (encrypted
-  team key, CMD menu Error reports). Still to verify: one real send. See `docs/BUG_REPORT_PLAN.md`.
+  team key, CMD menu Error reports); the 3.0.10 fix made the host reports script load again (user-checked On/Off toggle). Still to verify: one real send to Notion. See `docs/BUG_REPORT_PLAN.md`.
 - **Commit-build CI:** retargeted to `experimental` (2026-12-07, build only; publishing stays off). See
   `docs/PUBLISHING_SECURITY.md`.
 - Plan item 9 (remember the owner's update channel) was skipped; revisit only if wanted.

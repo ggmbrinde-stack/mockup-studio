@@ -1,85 +1,86 @@
 # Mockup Studio: Handoff
 
-Checkpoint **2026-12-09** (Command Center), after the 3.0.9 release. Older checkpoints live in Git history and
-`docs/archive/`. Milestone record: `docs/archive/MILESTONE_3.0.9.md`. Goal and plan: `docs/ROADMAP.md`;
-speed work: `docs/PERFORMANCE_PLAN.md`, `docs/VECTORIZE_SPEED_IDEAS.md`.
+Checkpoint **2026-12-09, evening** (Command Center), after the 3.0.10 release. Older checkpoints live in Git
+history and `docs/archive/`. Milestone records: `docs/archive/MILESTONE_3.0.9.md`, `MILESTONE_3.0.10.md`
+(Documentation, in progress). Goal and plan: `docs/ROADMAP.md`; speed work: `docs/PERFORMANCE_PLAN.md`,
+`docs/VECTORIZE_SPEED_IDEAS.md`.
 
 ## Current state (checked 2026-12-09)
 
-- **3.0.9 is released.** `main` = `experimental` = tag `3.0.9` (`68da0b3`, annotated). GitHub release 3.0.9
-  is latest (not draft or pre-release): `mockup-studio-3.0.9.zip` `sha256:12eaa5c7…` (the only .zip) and
-  `Install-Mockup-Studio.cmd` `sha256:58f285c6…`. The real 3.0.8 updater run against GitHub reports 3.0.9.
-- `experimental` also carries the 3.0.9 docs commit (milestone record, REFERENCE/ROADMAP fixes, this file).
-- Bundle `dist/assets/index-jQqrypeh.js`. Installed CEP copy = 3.0.9 (Installer: 57/57 files, 0 mismatches).
-  8 old bundles are still in the installed folder; delete only with the user's yes.
-- `tmp/` is an unreviewed side CMD: never commit or ship it.
-- **Credential:** `agent/notion-report.local.json` (plain Notion key) exists in the repo folder and the
-  installed copy, gitignored. Never read, print or commit it. The repo copy can go once the user agrees.
-  The team password was rotated on 2026-12-08 after a first one was pasted in chat; it is never written down here.
-- Sessions renewed 2026-12-09 from `coordination/handoffs/{complex-coding,installer,release,coding}.md`.
+- **3.0.10 is released.** `main` = `experimental` = tag `3.0.10` (annotated `842e491b`) → `4fc7754`, pushed, no
+  unpushed commits. GitHub release 3.0.10 is latest (not draft or pre-release), with 2 assets:
+  `mockup-studio-3.0.10.zip` `sha256:eba2a11e…` (386,724 B, 58 files) and `Install-Mockup-Studio.cmd` `sha256:a57ff41d…`.
+- Manifest 3.0.10. Bundle `dist/assets/index-f5-b7OxL.js` (the only one). Installed CEP copy = 3.0.10; its
+  `dist/` and changed agent/host files match the repo (`diff -rq`, `cmp`).
+- Working tree: only `tmp/` untracked (unreviewed side CMD; never commit or ship it).
+- `mockup-studio-3.0.10.zip` sits at the repo root (gitignored).
+- **Credential:** the repo's plain `agent/notion-report.local.json` was deleted 2026-12-09; the installed copy
+  keeps its unlocked key. Never read, print or commit `*.local.json`. The team password is never written down.
+- Sessions: the Command Center and all specialists were renewed 2026-12-09. Specialists are nested under
+  this Command Center in sidebar section `Mockup_Studio`. The Reviewer is started fresh per review.
 
-## Open work (not built or not tested)
+## What 3.0.10 changed (since 3.0.9)
 
-| Item | Status |
-|---|---|
-| Speed idea 6: reuse the SVG for repeated artwork (no upload) | Planned next speed step; not started |
-| Bug reports panel "doesn't work" (user, 2026-12-07) | Set aside by the user; no break found yet |
-| Colleague "No download started" fix | Shipped; no real Custom-preset test |
-| Notion reports | Shipped; no real send yet (needs the user's yes: adds a row) |
-| Colleague update 3.0.8 → 3.0.9 | Shipped; first real colleague update is the test |
-| Left for now by the user | "9 selected · 3 at once" label, "Starting the background vectorizer…" text, watchdog (back-off only) |
+| Area | Change | Status |
+|---|---|---|
+| Error reports | `host/reports.jsx`: an unquoted ES3 `export` key stopped the file loading; the Settings status line has a colour dot | Real Illustrator: On/Off toggle works |
+| Warm Chrome record | BOM-tolerant shared reader, rename retry ~1.2 s, atomic ctl start record, self-heal to `agent-daemon.json.bad-<ts>` only after 3 quiet min and with a free profile `lockfile` | Tests only; the colleague's real file not seen |
+| Save wait | `VB.ping` 1 s before a batch; while Illustrator is busy it waits up to 2 min, then starts (`lib/host-ready.ts`) | Tests and mock only |
+| CI | `tools/test-updater.cjs` lock-fixture wait 30 s (`e663dbd`) | Commit builds green since |
 
-Briefs and reviews: notes folder `%APPDATA%\Claude\side-session-notes\local_1215c3e4-aa59-4e05-850b-fc3ec88a6227\`.
+Reviews (notes folder `%APPDATA%\Claude\side-session-notes\local_187ae32f-02d3-45aa-9842-1201c4db9dac\`):
+`review-3.0.10-reports-daemon.md`, `review-3.0.10-round2.md` (no blockers; S1, N1, N4, R1, R4 fixed).
 
-## Verified (2026-12-08/09 unless dated)
+## Verified (2026-12-09)
 
-- `test-bug-reports`, `verify-host`, `verify-all` 0 (Command Center and Complex Coding).
-- 2026-12-09 (Command Center): `gh api …/releases/latest` = 3.0.9, assets and digests as above; the 3.0.8 updater
-  (`git archive 3.0.8`, `node agent/update.js --action check`) exit 0, state `available`, 3.0.8 → 3.0.9.
-  Reviewer: updater fix no blocker (`review-3.0.9-updater.md`). `main`, tag and release checked with `git ls-remote`.
-- `test-installer-menu` against the committed rebuilt CMD, `test-maintenance`, `test-updater` 0 (Installer);
-  `test-commit-publish` 0 in PowerShell (fails in Git Bash: GNU tar path issue). CMD payload: 64 files,
-  0 hash mismatches, 0 `*.local.json`, `.enc.json` included.
-- Real console setup by the user: `.enc.json` written; repo and installed copies identical; no `ntn_`/`secret_`
-  inside; key ~49 chars. `--status` = `active`.
-- 2026-12-07: full suite incl. `test-vectorization`, `test-daemon-cancel`, `test-sign-in-launcher`,
-  `test-update-display`, `npm verify` 0; user tests 9/9 placed (2 workers: 65 s for 9).
+- `node tools/verify-all.cjs` 0 (9/9), `npm --prefix modern-ui run verify` 0, `node tools/test-bug-reports.cjs` 0,
+  `node ../tools/verify-host.cjs` 0 (Command Center, on the final tree before release).
+- `node tools/test-updater.cjs` 0 in PowerShell (it fails in Git Bash: GNU tar path issue).
+- Commit builds: run 48281715822 (`e663dbd`) and 48332308242 (`4fc7754`) success.
+- `git ls-remote` and `gh api …/releases/latest`: refs, tag, assets and digests as above; notes contain no key.
+- A real 3.0.9 updater (`git archive 3.0.9` in the scratchpad, `node agent/update.js --action check`) exit 0:
+  state `available`, 3.0.9 → 3.0.10.
+- User in real Illustrator on the installed candidate: Error reports On → Off → On; Warm Chrome batches 9/9 and
+  1/1 placed; a Stop gave a local cancellation report; `Documents\VectorizerBridge\bug-reports\` now exists.
+- Installer (reported): CMD payload 0 mismatches, 0 `*.local.json`, `.enc.json` included; ZIP 58 files match.
 
 ## Not verified
 
-- Unlock with the team password on a second PC.
-- One real report to Notion (needs the user's yes; adds a row).
-- The 3.0.9 CMD as a real install on a colleague PC (the disposable 3.0.8 → 3.0.9 test passed).
-- A real Custom-preset export (colleague bug); REA capture of the export page (one upload, user OK).
-- The 12-05 stall cause; Reviewer M1 (ExtendScript read share mode).
+- Ctrl+S during Vectorize in real Illustrator (the user deferred it; the release notes say so).
+- A colleague's real update to 3.0.10, and whether the colleague's broken `agent-daemon.json` heals.
+- One real Notion report; unlock with the team password on a second PC.
+- A real Custom-preset export (colleague bug from 3.0.8).
 
 ## Decisions to preserve
 
 - Reliability and speed before features; never lower image quality; no document kept open between batches.
-- Identity fix stopped by the user (2026-12-07). Max workers 2 (2026-12-07). Stall = stop the batch.
-- **Repo is public:** the Notion key ships only encrypted; the team password never goes in Git, chat or
-  tickets. A new setup = new password + CMD rebuild. Everything key-related runs from the CMD menu (2026-12-08).
+- Max workers 2; a stall stops the batch; the identity fix is stopped (2026-12-07).
+- Save wait: only a save in progress blocks, the panel waits then starts by itself, checked only at batch
+  start (user, 2026-12-09).
+- **Repo is public:** the Notion key ships only encrypted; the team password never goes in Git, chat or tickets.
 - Colleagues get only `main`/stable. Work in this checkout. English only. `dist/` committed; one `.cmd`
-  installer; publishing disabled; no tags or releases unasked. No subagents for project work.
+  installer; publishing workflow disabled; no tags or releases unasked.
+- A Command Center commit can be handed to Release (user, 2026-12-09).
 
 ## Open decisions (user)
 
-1. Next work: speed idea 6, the Bug reports panel issue, or the real tests (Custom preset, one Notion send).
-2. Keep or remove the panel's team-password field (kept for now).
-3. Deletes waiting for a yes: the repo's plain `.local.json`, 8 old installed bundles, installer temp folders
-   (`ms-upd309-*`, `ms-menu-*`, `ms-maint-*`), `%TEMP%\ms308check`.
-4. Later Reviewer nits: double download on re-click, evidence clean-up, Stop during the 120 s wait,
-   closed-document names, consent for old opt-ins, no HTTPS_PROXY; 2 rare Stop cases (`stop-fix-review.md`).
+1. Next work: test Ctrl+S during Vectorize; speed idea 6 (reuse the SVG for repeated artwork); one real Notion test report.
+2. Reviewer minors left open: M1 (sync retry can block the daemon ~1.2 s), R2, R3, R5, `ctl stop` with an
+   unreadable record; older nits in `stop-fix-review.md`.
+3. Deletes waiting for a yes: two empty `%TEMP%\vb-lockprobe-*` folders; the repo-root ZIP once it is no longer needed.
+4. Keep or remove the panel's team-password field (kept for now).
 
 ## Next action
 
-1. The user picks the next work; the Command Center briefs one specialist.
-2. With the user's yes: one real Notion test report, then the deletes above.
-3. Tell colleagues to update to 3.0.9 and unlock once with the team password (given privately).
+1. Send colleagues the 3.0.10 update message (EN/PT drafted in the Command Center chat); the password goes privately.
+2. Ask the colleague who hit "Warm Chrome record is unreadable" to update and report; collect
+   `agent-daemon.json(.bak)` and `agent-log.txt` if it repeats (Complex Coding).
+3. With the user's OK: the real Ctrl+S test, then the next work item.
 
 ## First message for a fresh session of each role
 
 Start each in this folder, named `Mockup Studio · <Role>`, with the model and effort from `AGENTS.md`.
+The Command Center starts the specialists with `start_session` so they nest under it (see the memory note).
 Paste the block as the first message. The Reviewer gets a review brief instead of a handoff.
 
 ```text
