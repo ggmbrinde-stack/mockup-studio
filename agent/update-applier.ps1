@@ -51,7 +51,8 @@ function Assert-Backup([string]$root) {
   $expected = Get-Content -LiteralPath $meta -Raw | ConvertFrom-Json
   if ($expected.format -ne 1 -or $expected.version -ne (Version $root)) { throw 'Backup identity is invalid.' }
   $actual = Hash-Tree $root
-  $properties = @($expected.files.PSObject.Properties)
+  # Per-PC credentials are never restored; backups made by 3.0.8 and earlier still list them.
+  $properties = @($expected.files.PSObject.Properties | Where-Object { $_.Name -notmatch '(^|/)[^/]*\.local\.json$' })
   if ($properties.Count -ne $actual.Count) { throw 'Backup file count differs from its manifest.' }
   foreach ($p in $properties) { if ($actual[$p.Name] -ne $p.Value) { throw "Backup file is corrupt: $($p.Name)" } }
   return $expected

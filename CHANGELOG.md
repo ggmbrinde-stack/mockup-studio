@@ -1,5 +1,31 @@
 # Changelog — Mockup Studio
 
+## 3.0.9 — 2026-12-08
+
+### Faster
+- **Batches pick their own speed.** 1 worker for 1-4 images, 2 from 5 images, capped by the worker setting. A batch drops back to 1 worker when the site is slow or busy, and uploads start at least 1.5 s apart.
+- **Export overlaps upload.** The next image is exported while the previous one uploads, all in one hidden temporary document per batch. In a real test, our own time per item fell from about 8.5 s to 5.3 s for one image and 3.4 s in a batch.
+- **Warm Chrome reuses its pages.** A page waits on the vectorizer.ai home page, so the next job skips the page load.
+
+### Fixed
+- **"No download started"** is handled: the export form is fitted, falls back to the General preset if needed, and the download is clicked once more before the item fails. Screenshots are kept as evidence. Export notes are shown in EN and PT.
+- **Stalled items and batches stop cleanly.** An item that makes no progress for 90 s fails as "stuck". A stalled batch stops new uploads and marks the items that were not sent as skipped.
+- **Batch status is reliable.** Status files are written atomically, so a finished item is no longer lost, and a cancelled job stops downloading.
+- **No long wait for the image-size dialog** when the PNG is already under the site's limit.
+- **Hangs while waiting for the site** are detected and reported instead of blocking the run.
+- **Restore previous version** accepts backups made by 3.0.8 and earlier, and a restore never brings back an old unlocked key.
+
+### Changed
+- **Warm Chrome stays on.** The panel restarts a stopped or crashed Warm Chrome by itself, never during a batch or sign-in. Stop cancels only the running jobs; Chrome keeps running and exits after 60 idle minutes.
+- **Settings menu behind a gear button.** Settings, Updates, Bug reports and Log open in their own view; Back or Escape returns to the main panel.
+- **Clearer updates.** The update banner opens an "Update to vX" dialog with the notes and a restart warning. Restore points show their version and date.
+- **One-click installer.** Enter installs when the panel is missing or older, a failed Check offers Repair, and backups keep the newest 5.
+
+### Added
+- **Automatic bug reports to the team.** After a failure, a small redacted report goes to the team's Notion bug list in the background, rate-limited, with a one-time notice and an on/off switch. The Notion key ships only encrypted; a team password unlocks it once per PC from the installer's new **Error reports** menu or the panel.
+
+> **Note:** updating from 3.0.8 through the panel removes a hand-placed `notion-report.local.json`. Unlock error reports once with the team password afterwards.
+
 ## 3.0.8 — 2026-12-04
 
 ### Fixed

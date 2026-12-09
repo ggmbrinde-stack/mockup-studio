@@ -298,6 +298,14 @@ fs.readFileSync = function (p, ...rest) {
   console.log('ok retention after apply keeps the newest 5 updater backups');
   assert.equal(updater.installedIdentity(dest).commit, shaA);
   assert.equal(updater.validateBackup(backup).version, '3.0.6');
+  // A backup made by the 3.0.8 applier lists (and holds) per-PC credentials; it must still validate.
+  const metaFile = path.join(backup, 'updater-backup.json'), metaRaw = fs.readFileSync(metaFile, 'utf8');
+  const legacy = JSON.parse(metaRaw); legacy.files['agent/legacy-test.local.json'] = '0'.repeat(64);
+  fs.writeFileSync(metaFile, JSON.stringify(legacy));
+  write(backup, 'agent/legacy-test.local.json', '{"fixture":"not a real token"}');
+  assert.equal(updater.validateBackup(backup).version, '3.0.6', 'legacy backup that lists a credential still validates');
+  fs.writeFileSync(metaFile, metaRaw); fs.rmSync(path.join(backup, 'agent', 'legacy-test.local.json'));
+  console.log('ok legacy backup listing a credential validates');
   write(backup, 'host/core.jsx', 'corrupt');
   assert.equal(updater.listBackups(base).find(b => b.id === '3.0.6-one').valid, false);
   console.log('ok apply and verified backup; corrupt backup disabled');
@@ -371,6 +379,13 @@ fs.readFileSync = function (p, ...rest) {
   const listed = updater.listBackups(base);
   assert(listed.some(b => b.id === '3.0.6-one' && !b.valid));
   assert(listed.some(b => b.id === 'apply-copy-failure' && b.valid));
+  // Make it a 3.0.8-style backup: it lists and holds a different credential. The applier must accept it
+  // and keep the live credential (credKept below), never restore the backup's copy.
+  const legacyMeta = path.join(originalBackup, 'updater-backup.json');
+  const legacyBackup = JSON.parse(fs.readFileSync(legacyMeta, 'utf8'));
+  write(originalBackup, 'agent/notion-report.local.json', '{"fixture":"old backup copy, not a real token"}');
+  legacyBackup.files['agent/notion-report.local.json'] = crypto.createHash('sha256').update(fs.readFileSync(path.join(originalBackup, 'agent/notion-report.local.json'))).digest('hex');
+  fs.writeFileSync(legacyMeta, JSON.stringify(legacyBackup));
   outcome = run(ps, 'before-restore-success', originalBackup, 'restore', '3.0.7', shaA);
   assert.equal(outcome.result.status, 0, outcome.result.stderr);
   assert.equal(outcome.report.state, 'restored');

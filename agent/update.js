@@ -304,7 +304,8 @@ function validateStaged(root, target) {
 function validateBackup(root) {
   const meta = JSON.parse(fs.readFileSync(path.join(root, 'updater-backup.json'), 'utf8'));
   if (meta.format !== 1 || meta.version !== readInstalledVersion(root)) throw new Error('Backup identity mismatch.');
-  const expected = meta.files || {};
+  // Per-PC credentials are never restored from a backup; older updaters (3.0.8 and earlier) listed them.
+  const expected = Object.fromEntries(Object.entries(meta.files || {}).filter(([rel]) => !/(^|\/)[^/]*\.local\.json$/i.test(rel)));
   for (const rel of BACKUP_REQUIRED_FILES) if (!expected[rel]) throw new Error('Backup missing ' + rel);
   const actual = {};
   function walk(dir, prefix) {

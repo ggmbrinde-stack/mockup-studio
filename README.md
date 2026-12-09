@@ -1,4 +1,4 @@
-# Mockup Studio - Adobe Illustrator panel (v3.0.8)
+# Mockup Studio - Adobe Illustrator panel (v3.0.9)
 
 **Magnific image tools (in development):** Creative 2x/4x upscale and Precision restoration of a selected image or artwork. **Test offline (free)** checks the installed worker and request/response code with a local fake; it never calls Magnific or uses credits. A real run requires an API key available to Illustrator's process and explicit paid-run confirmation. Results are saved in `Documents\VectorizerBridge\magnific\results` and fitted on a new layer in the original document. See [the setup and test notes](docs/MAGNIFIC.md); real Magnific and Illustrator tests remain pending.
 
@@ -69,7 +69,7 @@ See `ARCHITECTURE.md` for details and `AGENTS.md` for AI-agent contracts/invaria
 ## Docs
 - `AGENTS.md` — AI agent context, contracts, invariants, freeze rules
 - `ARCHITECTURE.md` — layers, modules, interfaces
-- `CHANGELOG.md` — release notes (current: 3.0.8)
-- `HANDOFF.md`, `ARCHITECTURE.md` — current state and layers (3.0.8)
+- `CHANGELOG.md` — release notes (current: 3.0.9)
+- `HANDOFF.md`, `ARCHITECTURE.md` — current state and layers (3.0.9)
 - `docs/archive/` — superseded 2.2.0–2.3.x snapshots, the unimplemented multi-tool plan and the old
   2.3.1 release runbook; history only
