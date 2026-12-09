@@ -637,27 +637,62 @@ async function panelUnlockChecks(FAKE, PW) {
   };
   const timers = { setTimeout, clearTimeout };
   const lib = load(path.join(ui, 'src/lib/report-unlock.ts'), {}, { window: timers, JSON, String });
+  /* Exactly the nine functions CEP 9-12 put on cep.process (CEP-Resources CEPEngine_extensions.js and the
+     Illustrator 2026 CEPHtmlEngine.exe); the stdin writer is `stdin`, there is no `writeStdin`. */
+  const CEP_PROCESS_NAMES = ['createProcess', 'stdout', 'stderr', 'stdin', 'getWorkingDirectory', 'waitfor', 'onquit', 'isRunning', 'terminate'];
   const fakeProc = (answer) => {
-    const p = { calls: [], stdin: [], out: null, quit: null, killed: false };
-    p.createProcess = (...a) => { p.calls.push(a); return { err: 0, data: 11 }; };
-    p.stdout = (pid, cb) => { p.out = cb; };
-    p.onquit = (pid, cb) => { p.quit = cb; };
-    p.terminate = () => { p.killed = true; };
-    p.writeStdin = (pid, data) => { p.stdin.push(data); if (answer) setTimeout(() => answer(p, data), 5); };
-    return p;
+    const p = {};
+    const seen = { calls: [], sent: [], out: null, quit: null, killed: false };
+    p.createProcess = (...a) => { seen.calls.push(a); return { err: 0, data: 11 }; };
+    p.stdout = (pid, cb) => { seen.out = cb; return { err: 0 }; };
+    p.stderr = () => ({ err: 0 });
+    p.stdin = (pid, data) => { seen.sent.push(data); if (answer) setTimeout(() => answer(seen, data), 5); return { err: 0 }; };
+    p.getWorkingDirectory = () => ({ data: '', err: 0 });
+    p.waitfor = () => ({ err: 0 });
+    p.onquit = (pid, cb) => { seen.quit = cb; return { err: 0 }; };
+    p.isRunning = () => ({ data: true, err: 0 });
+    p.terminate = () => { seen.killed = true; return { err: 0 }; };
+    return { p, seen };
   };
+  // cepProcess(): CEP's real shape is accepted; without `stdin` it is not; a `writeStdin` alone is not enough.
+  const withCep = (procObj) => { timers.cep = procObj === undefined ? undefined : { process: procObj }; try { return lib.cepProcess(); } finally { delete timers.cep; } };
+  const real = fakeProc(null).p;
+  assert.deepEqual(Object.keys(real).sort(), CEP_PROCESS_NAMES.slice().sort(), 'the fake has exactly CEP\'s names');
+  assert.equal(withCep(real), real, 'CEP\'s real process API is accepted');
+  const noStdin = Object.assign({}, real); delete noStdin.stdin;
+  assert.equal(withCep(noStdin), null, 'no stdin: rejected');
+  assert.equal(withCep(Object.assign({}, noStdin, { writeStdin: () => ({ err: 0 }) })), null, 'writeStdin alone is not enough');
+  assert.equal(withCep(undefined), null, 'no cep at all');
+  const fakeProcP = (answer) => { const f = fakeProc(answer); return Object.assign(f.p, { seen: f.seen }); };
   const once = (proc, pw, ms) => new Promise(ok => lib.runUnlock(proc, 'C:/node/node.exe', 'C:/ext/agent/bug-reports.js', pw, (r) => ok(JSON.parse(JSON.stringify(r))), ms));
-  let proc = fakeProc((p, data) => { p.out('{"ok":'); p.out((data === PW + '\n' ? 'true,"state":"active"}' : 'false,"error":"wrong"}') + '\n'); });
+  let proc = fakeProcP((s, data) => { s.out('{"ok":'); s.out((data === PW + '\n' ? 'true,"state":"active"}' : 'false,"error":"wrong"}') + '\n'); });
   assert.deepEqual(await once(proc, PW), { ok: true, state: 'active' });
-  assert.deepEqual(proc.calls, [['C:/node/node.exe', 'C:/ext/agent/bug-reports.js', '--unlock']], 'argv never holds the password');
-  assert.deepEqual(proc.stdin, [PW + '\n'], 'the password goes to stdin, once');
+  assert.deepEqual(proc.seen.calls, [['C:/node/node.exe', 'C:/ext/agent/bug-reports.js', '--unlock']], 'argv never holds the password');
+  assert.deepEqual(proc.seen.sent, [PW + '\n'], 'the password goes to stdin, once');
   assert.equal((await once(proc, 'not the password at all')).error, 'wrong');
-  proc = fakeProc((p) => p.quit());
+  proc = fakeProcP((s) => s.quit());
   assert.equal((await once(proc, PW)).error, 'failed', 'an exit without an answer');
-  proc = fakeProc(null);
-  assert.equal((await once(proc, PW, 50)).error, 'timeout'); assert(proc.killed, 'a hung unlock is ended');
-  proc = fakeProc(null); proc.createProcess = () => ({ err: 2 });
+  proc = fakeProcP(null);
+  assert.equal((await once(proc, PW, 50)).error, 'timeout'); assert(proc.seen.killed, 'a hung unlock is ended');
+  proc = fakeProcP(null); proc.createProcess = () => ({ err: 2 });
   assert.equal((await once(proc, PW)).error, 'launch');
+  // The answer arrives without its newline, then the process exits: it still counts (same shape check).
+  proc = fakeProcP((s, data) => { s.out(data === PW + '\n' ? '{"ok":true,"state":"active"}' : '{"ok":false,"error":"wrong"}'); s.quit(); });
+  assert.deepEqual(await once(proc, PW), { ok: true, state: 'active' }, 'answer without a newline, then exit');
+  assert.equal((await once(proc, 'not the password at all')).error, 'wrong');
+  proc = fakeProcP((s) => { s.out('{"state":"active"}  '); s.quit(); });
+  assert.equal((await once(proc, PW)).error, 'failed', 'an answer without "ok" is not success');
+  proc = fakeProcP((s) => { s.out('not json'); s.quit(); });
+  assert.equal((await once(proc, PW)).error, 'failed');
+  // CEP refuses a call ({err} non-zero): fail at once and end the child, never wait for the 60 s timer.
+  const fast = async (proc) => { const t0 = Date.now(); const r = await once(proc, PW, 60000); return { r, ms: Date.now() - t0 }; };
+  proc = fakeProcP(null); const stdin0 = proc.stdin; proc.stdin = (pid, data) => { stdin0(pid, data); return { err: 3 }; };
+  let res = await fast(proc);
+  assert.equal(res.r.error, 'launch', 'stdin refused'); assert(res.ms < 1000, 'stdin refused fails fast: ' + res.ms); assert(proc.seen.killed, 'the child is ended');
+  proc = fakeProcP(null); proc.stdout = () => ({ err: 1 });
+  res = await fast(proc);
+  assert.equal(res.r.error, 'launch', 'stdout refused'); assert(res.ms < 1000, 'stdout refused fails fast: ' + res.ms); assert(proc.seen.killed, 'the child is ended');
+  assert.deepEqual(proc.seen.sent, [], 'no password is written when stdout cannot be read');
   assert.equal(lib.unlockWaitMs(0), 0); assert.equal(lib.unlockWaitMs(1), 2000); assert.equal(lib.unlockWaitMs(5), 60000);
 
   // The UI states (server render of the real component): active / locked / none.

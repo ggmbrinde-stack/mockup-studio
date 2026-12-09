@@ -670,7 +670,7 @@ export function installMockHost(): boolean {
       return {
         createProcess: () => ({ err: 0, data: 7 }),
         stdout: (pid: number, cb: (data: string) => void) => { outs.set(pid, cb); },
-        writeStdin: (pid: number, data: string) => {
+        stdin: (pid: number, data: string) => {
           const ok = data === MOCK_TEAM_PASSWORD + "\n";
           setTimeout(() => { if (ok) reportKey = "active"; outs.get(pid)?.(JSON.stringify(ok ? { ok: true, state: "active" } : { ok: false, error: "wrong" }) + "\n"); }, 900);
           return { err: 0 };

@@ -86,7 +86,7 @@ export function useVectorizer() {
         return;
       }
       actions.setState({ login: true, loginKind: "login", waitStartedAt: Date.now(), lastStatusAt: 0 });
-      actions.setStatus(actions.t("statusSignInOpen"));
+      actions.setStatusKey("statusSignInOpen");
       actions.setDetail(actions.t("statusSignInHint"));
     });
   }, [live, actions, evalJsx]);
@@ -133,7 +133,8 @@ export function useVectorizer() {
 
   const handleLoginState = useCallback((s: any) => {
     if (s.state === "loginOpen" || s.state === "loginWindow") {
-      actions.setStatus(actions.t("statusSignInOpen"));
+      // Polled every 400 ms while the window is open: setStatusKey logs it only when the status changes.
+      actions.setStatusKey("statusSignInOpen");
     } else if (s.state === "loginClosed") {
       signRequest.current = null;
       actions.setState({ login: false, loginKind: "" });

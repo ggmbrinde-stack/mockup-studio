@@ -1,5 +1,19 @@
 # Changelog — Mockup Studio
 
+## 3.0.11 — 2026-12-09
+
+> **Error reports:** unlock with the new team password (ask the team).
+
+### Fixed
+- **Unlocking error reports from the panel works.** Entering the team password in Settings › Error reports did nothing, because the panel could not pass it to the helper. It now does, and shows a clear error at once if Illustrator blocks the helper.
+- **"Sign-in window open" appears once in the log** instead of being repeated several times a second.
+
+### Changed
+- **New team key for error reports.** The previous key could not be unlocked, so 3.0.11 ships a new encrypted key. Unlock it once per PC with the new team password, from the panel or the installer's **Error reports** menu.
+
+### Known
+- Vectorizing during Ctrl+S has not yet been tested in a real Illustrator. Please report it if Illustrator still misbehaves while saving.
+
 ## 3.0.10 — 2026-12-09
 
 ### Fixed

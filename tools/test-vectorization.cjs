@@ -196,6 +196,50 @@ function stepUntil(done, limit = 500) {
 function run(p) { p.hook.vectorize(); flush(); }
 function summary(p) { return p.history.filter((v) => v.name === 'art.ai').at(-1); }
 
+{
+  // Sign-in polling: while the sign-in window is open, every poll (400 ms) answers "loginOpen". The status line is
+  // logged once, not on every poll. The fake actions follow core-context: setStatus always logs, setStatusKey
+  // only when the status text or key changes (guarded against the source below).
+  const core = fs.readFileSync(path.join(root, 'modern-ui/src/context/core-context.tsx'), 'utf8');
+  assert(/if \(cur\._statusText !== text \|\| cur\._statusKey !== key\) appendLogUI\(`\[status\] \$\{text\}`\);/.test(core), 'setStatusKey logs only a changed status');
+  assert(/const setStatus = useCallback\(\(text: string\) => \{\s*const raw = String\(text \|\| ""\);\s*appendLogUI\(/.test(core), 'setStatus always logs');
+  const logs = [], live = { runToken: 0, busy: false, waiting: false, login: false, loginKind: '', batch: null, settings: {} };
+  let cur = { text: '', key: '' };
+  const actions = {
+    live, t: (k) => 'T:' + k, runElapsedMs: () => 0, fmtElapsed: String,
+    setStatus(s) { logs.push('[status] ' + s); cur = { text: s, key: '' }; },
+    setStatusKey(k) { const text = 'T:' + k; if (cur.text !== text || cur.key !== k) logs.push('[status] ' + text); cur = { text, key: k }; },
+    setDetail() {}, showError() {}, log() {}, addHistory() {}, setState(patch) { Object.assign(live, patch); },
+    events: { handlers: {}, on(n, f) { (this.handlers[n] = this.handlers[n] || []).push(f); }, off() {}, emit(n, d) { (this.handlers[n] || []).forEach((f) => f(d)); } },
+  };
+  let statusAnswers = 0;
+  const evalJsx = (script, cb) => {
+    if (/^VB\.agentStatus/.test(script)) { statusAnswers++; cb(JSON.stringify({ state: 'loginOpen', time: 1 })); }
+  };
+  const effects = [];
+  const src = noteLib() + '\n' + stripTypeScriptTypes(fs.readFileSync(path.join(root, 'modern-ui/src/hooks/use-vectorizer.ts'), 'utf8'))
+    .replace(/^import .*;\s*$/gm, '').replace('export function useVectorizer', 'function useVectorizer') + '\nmodule.exports = useVectorizer();';
+  const m = { exports: {} };
+  vm.runInNewContext(src, {
+    module: m, window: { addEventListener() {}, removeEventListener() {} }, console, Date, setTimeout() { return 0; }, clearTimeout() {},
+    useCore: () => ({ actions }), useHost: () => ({ evalJsx, parseResult: (s) => JSON.parse(s), friendlyError: (s) => s }),
+    useRef: (current) => ({ current }), useMemo: (fn) => fn(), useCallback: (fn) => fn, useEffect: (fn) => effects.push(fn),
+    hostBridge: { hostOk: true }, getCS: () => null, setHostOk() {}, newKeeper: () => ({}), recordBugReport() {},
+    // The sign-in handover answers "started" at once (lib/sign-in-handover.ts is tested on its own).
+    startSignIn: (ev, mode, onWaiting, onResult) => { onWaiting(); onResult('started'); return { cancel() {} }; },
+    checkSignIn: () => ({ cancel() {} }),
+  });
+  const subscribe = effects.find((fn) => /poll:tick/.test(String(fn)));
+  assert(subscribe, 'the hook subscribes to poll:tick');
+  subscribe(); // also runs init(), which stops early here (no CSInterface)
+  logs.length = 0;
+  m.exports.signIn();
+  for (let i = 0; i < 9; i++) actions.events.emit('poll:tick');
+  assert.equal(statusAnswers, 9, 'nine polls answered "loginOpen"');
+  assert.deepEqual(logs, ['[status] T:statusClosingWarmChrome', '[status] T:statusSignInOpen'], 'logged once: ' + logs.join(' | '));
+  console.log('ok sign-in polling logs "Sign-in window open" once, not on every poll');
+}
+
 // Real host prepareBatch implementation supplies the source geometry to the panel.
 for (const warm of [false, true]) {
   const selection = [item(10, 200, 40, 25), item(110, 300, 55, 45)];
