@@ -410,15 +410,20 @@ fs.readFileSync = function (p, ...rest) {
   const lockedPartial = path.join(base, 'backups', 'locked-attempt.partial');
   write(lockedPartial, 'held.txt', 'other action owns the lock');
   const hold = cp.spawn('powershell', ['-NoProfile','-NonInteractive','-Command',
-    `$f=[IO.File]::Open('${lock.replace(/'/g,"''")}',[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None); [Console]::WriteLine('locked'); Start-Sleep -Seconds 12; $f.Dispose()`],
+    `$f=[IO.File]::Open('${lock.replace(/'/g,"''")}',[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None); [Console]::WriteLine('locked'); Start-Sleep -Seconds 60; $f.Dispose()`],
     { stdio: ['ignore','pipe','pipe'] });
   try {
-    // Give the fixture lock process a bounded time to acquire the exclusive handle.
-    const until = Date.now() + 4000;
+    // Give the fixture lock process a bounded time to acquire the exclusive handle. A cold CI runner
+    // can take well over 4 s to start PowerShell, so allow 30 s and sleep between probes instead of
+    // spinning. A missing lock file (ENOENT) means the fixture has not opened it yet. The fixture holds
+    // the lock for 60 s after acquiring it, and the finally block kills it as soon as the checks end.
+    const nap = new Int32Array(new SharedArrayBuffer(4));
+    const until = Date.now() + 30000;
     let acquired = false;
     while (Date.now() < until) {
       try { const fd = fs.openSync(lock, 'r+'); fs.closeSync(fd); }
-      catch (e) { acquired = true; break; }
+      catch (e) { if (e.code !== 'ENOENT') { acquired = true; break; } }
+      Atomics.wait(nap, 0, 0, 100);
     }
     assert(acquired, 'fixture process acquired lock');
     outcome = run(ps, 'locked-attempt');
